@@ -33,6 +33,10 @@ data "aws_caller_identity" "current" {}
 
 locals {
   s3_key_prefix = "incoming"
+
+  # Shared by module.budget and the import block below, so the imported budget
+  # and the configured one can't drift apart by name.
+  budget_name = "Monthly Budget"
 }
 
 # ---------------------------------------------------------------------------
@@ -172,6 +176,7 @@ module "monitoring" {
 module "budget" {
   source = "./modules/budget"
 
+  budget_name        = local.budget_name
   monthly_budget_usd = var.monthly_budget_usd
   sns_topic_arn      = module.monitoring.sns_topic_arn
   aws_account_id     = data.aws_caller_identity.current.account_id
@@ -181,5 +186,5 @@ module "budget" {
 # creating a second budget. Safe to delete this block once it has been applied.
 import {
   to = module.budget.aws_budgets_budget.monthly
-  id = "${data.aws_caller_identity.current.account_id}:Monthly Budget"
+  id = "${data.aws_caller_identity.current.account_id}:${local.budget_name}"
 }

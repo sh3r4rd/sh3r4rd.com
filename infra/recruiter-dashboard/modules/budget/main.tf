@@ -44,6 +44,8 @@ resource "aws_budgets_budget" "monthly" {
   depends_on = [aws_sns_topic_policy.alerts]
 }
 
+data "aws_partition" "current" {}
+
 # ---------------------------------------------------------------------------
 # SNS topic policy — Let AWS Budgets and Cost Anomaly Detection publish
 # ---------------------------------------------------------------------------
@@ -98,7 +100,7 @@ data "aws_iam_policy_document" "alerts_topic" {
     condition {
       test     = "ArnLike"
       variable = "aws:SourceArn"
-      values   = ["arn:aws:budgets::${var.aws_account_id}:*"]
+      values   = ["arn:${data.aws_partition.current.partition}:budgets::${var.aws_account_id}:*"]
     }
   }
 
