@@ -318,7 +318,8 @@ plan; RI conventions in `TRACKING.md` § 6
 
 ## D-14 — Well-Architected Generative AI Lens: high-risk findings and responses
 
-**Status:** Accepted · **Decided in:** week 1
+**Status:** Proposed · **Reviewed in:** week 1 · **Decided in:** weeks 3, 10 and 11, as each
+response's week starts
 
 The target architecture (end of week 12) was reviewed against the Well-Architected Tool's
 **Generative AI Lens** (version `2025-04-17`) as workload `Recruiter Intelligence` on
@@ -342,8 +343,9 @@ stands still. Real-data evals run by hand from a laptop.
   3. Refresh the real golden set each quarter with newly arrived, stratified emails, so it keeps
      up with real input.
 
-  Week 10's `needs_review` rate and confidence distribution are the cheap drift signals between
-  runs.
+  Between runs, the cheap drift signals are the `needs_review` rate (week 3's threshold) and the
+  confidence distribution. Week 10's metrics don't include either yet, so add both to its
+  extraction metrics and dashboard.
 
 **HRI-2. Nothing deploys the backend; it ships by a local `terraform apply`** (genops4, missing
 GENOPS04-BP02). The plan has GenAIOps pieces: Terraform for everything, versioned prompts in
@@ -363,30 +365,42 @@ passes in CI therefore doesn't prove what was deployed.
       time
   - **(b) Accept manual applies as a recorded risk**, with guardrails:
     - apply only from a clean checkout of `main`, from a saved plan
-    - build reproducibly (`-trimpath`, `-buildvcs=false`), so local and CI artifacts hash the
-      same
+    - build reproducibly, so local and CI artifacts hash the same: pin the Go toolchain (a
+      `toolchain go1.25.N` line in each `go.mod`, with CI's `setup-go` reading
+      `go-version-file` instead of the floating `'1.25'`), and build with `-trimpath` and
+      `-buildvcs=false`. The flags alone aren't enough, because two patch releases build
+      different binaries
     - record each apply in the journal
   - **Recommendation:** (a) if week 11 has room, otherwise (b) until week 12.
 
 **Also recorded:**
 - **MRI-1. Throughput is never compared with quotas** (genrel1, medium, missing
-  GENREL01-BP01). Demand is small, capped (D-09) and spread across Regions by a US
-  cross-Region inference profile. But nothing checks the account's Bedrock on-demand quotas for
-  the chosen models, and nothing alarms on throttling. Per-record failures are non-fatal, so a
-  throttled extraction that runs out of retries is archived but not extracted until week 10's
-  re-extraction.
+  GENREL01-BP01). Demand is small and spread across Regions by a US cross-Region inference
+  profile. D-09's caps bound only the public fit analyzer: extraction follows inbound mail
+  volume, and week 10's archive backfill is a burst. Nothing checks the account's Bedrock
+  on-demand quotas for the chosen models, and nothing alarms on throttling. A throttled
+  extraction that runs out of retries isn't even recorded as a failure. The extractor returns
+  an all-`Unknown`, zero-confidence result (`models.UnknownResult`), which is written like any
+  other row and counted as a success. The insert-only writer then skips that key if the email
+  is replayed. Week 10's re-extraction repairs such rows once, as part of the backfill, but
+  nothing repairs the ones that arrive after it.
   - **Response: open.** Proposed:
     - week 3: record the chosen model's requests-per-minute and tokens-per-minute quotas next
-      to the comparison in D-01
+      to the comparison in D-01, and record retry exhaustion as its own extraction status
+      instead of a success
     - week 10: alarm on `AWS/Bedrock` `InvocationThrottles`, and plot tokens per minute against
-      the quota on the dashboard
+      the quota on the dashboard. Count the exhausted status in the extraction-status metric,
+      and keep a re-runnable re-extraction for rows with that status, which updates the
+      existing row rather than inserting
 - **Accepted risks marked not applicable in the tool:**
   - no VPC endpoints for Bedrock (gensec1_2)
   - no cross-Region copy of the KB (genrel5_2)
   - no multi-Region agent hosting (genrel5_3)
 
-  Each follows from the serverless, single-Region shape pinned by SES (D-11). None of them
-  raises the risk count, and each is listed with its reason in `WA-GENAI-LENS.md`.
+  The VPC-endpoint one follows from having no VPC: endpoints would add one, plus a per-endpoint,
+  per-AZ hourly charge. The two KB and agent ones follow from the single-Region shape pinned by
+  SES (D-11). None of them raises the risk count, and each is listed with its reason in
+  `WA-GENAI-LENS.md`.
 
 **Revisit** at the end of week 12. Re-answer the lens for what was actually built, record a
 second milestone and compare it with `RI-W01 baseline`.

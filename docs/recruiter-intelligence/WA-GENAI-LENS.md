@@ -56,7 +56,8 @@ and the plan's response to each are recorded in [`DECISIONS.md`](DECISIONS.md) Â
 | Sustainability | 3 | 0 | 0 | 3 |
 | **Total** | **29** | **2** | **1** | **26** |
 
-No question is unanswered, and none was marked not applicable as a whole.
+No question is unanswered, and none was marked not applicable as a whole. Where a row below
+says "not applicable", it is a practice within the question that was marked so.
 
 ## Findings
 
@@ -64,7 +65,7 @@ No question is unanswered, and none was marked not applicable as a whole.
 |---|---|---|---|---|
 | HRI-1 | genops1: consistent model output quality | High | GENOPS01-BP01, periodically evaluate functional performance | **Open.** The plan evaluates on every change but never on a schedule. Proposed for week 11: a scheduled run of the synthetic suites plus a monthly real-data run |
 | HRI-2 | genops4: lifecycle automation | High | GENOPS04-BP02, GenAIOps | **Open, owner decision.** CI evaluates but nothing deploys the backend. Proposed: a plan-on-PR, apply-on-merge pipeline through GitHub OIDC, or accept manual applies as a recorded risk |
-| MRI-1 | genrel1: throughput quotas | Medium | GENREL01-BP01, scale throughput as a function of utilization | **Open.** Proposed: check Bedrock quotas before the week 3 cutover, and alarm on `InvocationThrottles` in week 10 |
+| MRI-1 | genrel1: throughput quotas | Medium | GENREL01-BP01, scale throughput as a function of utilization | **Open.** Proposed: check Bedrock quotas and record retry exhaustion as its own status before the week 3 cutover, then alarm on `InvocationThrottles` and keep a re-runnable re-extraction in week 10 |
 
 Improvement plans:
 [GENOPS01-BP01](https://docs.aws.amazon.com/wellarchitected/latest/generative-ai-lens/genops01-bp01.html),
@@ -101,13 +102,13 @@ index, is covered by the week 2 synthetic injection emails and the week 8 red te
 | Security | gensec3 | How do you monitor and audit events associated with your generative AI workloads? | Week 8 adds CloudTrail for Bedrock and invocation logs (KMS, 30 days). Data events for the KB and the archive need an explicit opt-in | 8, 10 | None |
 | Security | gensec4 | How do you secure system and user prompts? | Prompt Management for extraction. Public input is validated, guardrailed and classified. Email text is spotlighted and red-teamed | 3, 8, 9 | None |
 | Security | gensec5 | How do you prevent excessive agency for models? | Read-only tools, IAM boundaries on the agent role, Cognito-gated MCP, and no publishing without a human | 6, 7, 8 | None |
-| Security | gensec6 | How do you detect and remediate data poisoning risks? | Not applicable: nothing is trained. The RAG analogue (crafted emails in the index) is covered by the week 8 red team | n/a (RAG analogue: 2, 4, 8) | None |
-| Reliability | genrel1 | How do you determine throughput quotas (or needs) for foundation models? | **Gap:** demand is capped and measured, but never compared with the account's Bedrock quotas, and nothing alarms on throttling | open | **Medium** |
-| Reliability | genrel2 | How do you maintain reliable communication between different components of your generative AI architecture? | Not applicable: no VPC or customer-managed network paths, only regional AWS endpoints | n/a | None |
+| Security | gensec6 | How do you detect and remediate data poisoning risks? | Its practice (gensec6_1) is marked not applicable: nothing is trained. The RAG analogue (crafted emails in the index) is covered by the week 8 red team | n/a (RAG analogue: 2, 4, 8) | None |
+| Reliability | genrel1 | How do you determine throughput quotas (or needs) for foundation models? | **Gap:** demand is small and measured (only the public fit analyzer is capped), but never compared with the account's Bedrock quotas, and nothing alarms on throttling | open | **Medium** |
+| Reliability | genrel2 | How do you maintain reliable communication between different components of your generative AI architecture? | Its practice (genrel2_1) is marked not applicable: no VPC or customer-managed network paths, only regional AWS endpoints | n/a | None |
 | Reliability | genrel3 | How do you implement remediation actions for generative AI workload loops, retries, and failures? | Schema validation, retries, structured tool errors, graceful refusal on cap, and timeouts and step limits on the agent | 1, 3, 6, 7, 9, 11 | None |
-| Reliability | genrel4 | How do you maintain versions for prompts, model parameters, and foundation models? | Prompt Management versions. AppConfig records which model and prompt version each surface uses and can roll it back | 3, 9, 11 | None |
+| Reliability | genrel4 | How do you maintain versions for prompts, model parameters, and foundation models? | Prompt Management versions the extraction prompt. AppConfig selects extraction's model and prompt version and can roll it back (week 11's canary). **Thinner:** the fit, agent and summary prompts are versioned in git and roll back by redeploy (see "Smaller observations") | 3, 11 | None |
 | Reliability | genrel5 | How do you distribute inference workloads over multiple regions of availability? | Inference uses a US cross-Region profile. The KB and agent are single-Region by design (SES pins us-east-1), an accepted risk | 3 | None |
-| Reliability | genrel6 | How do you design high-performance distributed computation tasks to maximize successful completion? | Not applicable: no training or distributed jobs. The batch job is managed and the backfill can be re-run | n/a | None |
+| Reliability | genrel6 | How do you design high-performance distributed computation tasks to maximize successful completion? | Its practice (genrel6_1) is marked not applicable: no training or distributed jobs. The batch job is managed and the backfill can be re-run | n/a | None |
 | Performance efficiency | genperf1 | How do you capture and improve the performance of your generative AI models in production? | A golden set for every surface, from week 2 on. Per-call metrics from week 3, dashboard in week 10 | 2, 3, 4, 6, 9, 10 | None |
 | Performance efficiency | genperf2 | How do you verify your generative AI workload maintains acceptable performance levels? | Week 10 load-tests `/fit`. Week 9 sweeps temperature and top-p. Week 3 picks the model by eval | 3, 9, 10 | None |
 | Performance efficiency | genperf3 | How do you optimize computational resources required for high-performance distributed computation tasks? | No distributed computation of its own; every model and the agent run on managed services | 3, 7 | None |
@@ -137,19 +138,29 @@ the lens describes. Worth a look in the week named:
   `RenderPrompt`. The same goes for S3 data events on `archive/`. Every one of them is on this
   plan's path. Name them, or decide against them, when week 8 is built
   ([Bedrock CloudTrail docs](https://docs.aws.amazon.com/bedrock/latest/userguide/logging-using-cloudtrail.html)).
-- **Throttled extractions (genrel1).** Per-record failures are non-fatal, so an extraction that
-  runs out of retries leaves an email that is archived but not extracted. Week 10's re-extraction
-  is the recovery path, and week 10's metric is what makes the gap visible.
+- **Throttled extractions (genrel1).** An extraction that runs out of retries isn't recorded as a
+  failure. The extractor returns an all-`Unknown`, zero-confidence result, which is written like
+  any other row and counted as a success, so a failed-record metric alone misses it. The
+  insert-only writer then skips that key if the email is replayed. Week 10's re-extraction
+  repairs such rows once, but it is a one-time backfill. The proposed fix in D-14 (MRI-1): a
+  distinct exhausted status from week 3, counted in week 10's extraction-status metric, and a
+  re-runnable re-extraction that updates the existing rows.
 
 ## Keeping it current
 
 Re-run the review against **what was actually built** at the end of week 12. Update the
-answers, record a second milestone, and compare it with milestone 1 here:
+answers with `update-answer` (one call per question, as in week 1), record a second milestone,
+and compare it with milestone 1:
 
 ```bash
 W=598b0aa89ae8b4d921e26e62b3261d95
 L=arn:aws:wellarchitected::aws:lens/genai
+# after update-answer for each changed question:
 aws wellarchitected get-lens-review --region us-east-1 --workload-id "$W" --lens-alias "$L"
 aws wellarchitected list-lens-review-improvements --region us-east-1 --workload-id "$W" --lens-alias "$L"
 aws wellarchitected create-milestone --region us-east-1 --workload-id "$W" --milestone-name "RI-W12 as built"
+# compare the baseline with the new milestone (list-milestones shows its number):
+aws wellarchitected list-milestones --region us-east-1 --workload-id "$W"
+aws wellarchitected get-lens-review --region us-east-1 --workload-id "$W" --lens-alias "$L" --milestone-number 1
+aws wellarchitected get-lens-review --region us-east-1 --workload-id "$W" --lens-alias "$L" --milestone-number 2
 ```
