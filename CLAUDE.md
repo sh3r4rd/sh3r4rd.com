@@ -98,7 +98,7 @@ All three targets prompt before overwriting anything. For non-interactive use, s
 
 ### SES Email Flow
 
-SES receives email → stores raw email in S3 (`incoming/`) → triggers email-parser Lambda → checks SES verdicts → copies the raw email to `archive/raw/` (`internal/archive`; skipped for a virus FAIL, and a failed copy fails the invocation so Lambda retries) → stops here if SPF, DKIM or spam FAILed → parses email with `internal/parser` → extracts recruiter data via OpenAI (`internal/extractor`) → sanitizes fields (`internal/sanitizer`) → writes `archive/clean/{id}.json` (`internal/archive`; a failure only logs) → writes to DynamoDB (`internal/db`) → tags the `incoming/` object with parse results (`internal/tagger`)
+SES receives email → stores raw email in S3 (`incoming/`) → triggers email-parser Lambda → checks SES verdicts → copies the raw email to `archive/raw/` (`internal/archive`; skipped for a virus FAIL, and a failed copy fails the invocation so Lambda retries) → stops here if SPF, DKIM or spam FAILed → parses email with `internal/parser` → extracts recruiter data via OpenAI (`internal/extractor`) → sanitizes fields (`internal/sanitizer`) → writes to DynamoDB (`internal/db`) → writes `archive/clean/{id}.json` (`internal/archive`; only when the DynamoDB row is new, so a retry can't replace it, and a failure only logs) → tags the `incoming/` object with parse results (`internal/tagger`)
 
 ### DynamoDB Schema
 

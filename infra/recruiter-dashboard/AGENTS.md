@@ -40,7 +40,7 @@ make -C ../.. tf-vars-diff   # check drift vs SSM (exit 1 == drift)
 
 ## Email Parsing Pipeline
 
-SES receives email → stores raw email in S3 (`incoming/`) → triggers email-parser Lambda → checks SES verdicts → copies the raw email to `archive/raw/` (`internal/archive`, SSE-KMS; skipped for virus) → parses with `internal/parser` → extracts recruiter data via OpenAI (`internal/extractor`) → sanitizes fields (`internal/sanitizer`) → writes `archive/clean/` (`internal/archive`) → writes to DynamoDB (`internal/db`) → tags S3 object (`internal/tagger`)
+SES receives email → stores raw email in S3 (`incoming/`) → triggers email-parser Lambda → checks SES verdicts → copies the raw email to `archive/raw/` (`internal/archive`, SSE-KMS; skipped for virus) → stops here if SPF, DKIM or spam FAILed → parses with `internal/parser` → extracts recruiter data via OpenAI (`internal/extractor`) → sanitizes fields (`internal/sanitizer`) → writes to DynamoDB (`internal/db`) → writes `archive/clean/` (`internal/archive`; only for a new DynamoDB row) → tags S3 object (`internal/tagger`)
 
 ## DynamoDB Schema
 

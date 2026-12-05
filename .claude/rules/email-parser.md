@@ -9,7 +9,7 @@ Processes incoming recruiter emails received via SES. Parses raw email, extracts
 
 ## Pipeline Flow
 
-SES receives email -> stores raw email in S3 (`incoming/`) -> triggers this Lambda -> SES verdict check -> `internal/archive` copies the raw email to `archive/raw/` (skipped for virus; a failed copy fails the invocation) -> SPF/DKIM/spam FAIL stops here -> `internal/parser` parses raw email -> `internal/extractor` calls OpenAI to extract recruiter data -> `internal/sanitizer` cleans/validates fields -> `internal/archive` writes `archive/clean/{id}.json` (a failure only logs) -> `internal/db` writes to DynamoDB -> `internal/tagger` tags S3 object with parse results
+SES receives email -> stores raw email in S3 (`incoming/`) -> triggers this Lambda -> SES verdict check -> `internal/archive` copies the raw email to `archive/raw/` (skipped for virus; a failed copy fails the invocation) -> SPF/DKIM/spam FAIL stops here -> `internal/parser` parses raw email -> `internal/extractor` calls OpenAI to extract recruiter data -> `internal/sanitizer` cleans/validates fields -> `internal/db` writes to DynamoDB -> `internal/archive` writes `archive/clean/{id}.json` (only when the DynamoDB row is new, so a retry can't replace it; a failure only logs) -> `internal/tagger` tags S3 object with parse results
 
 ## Package Structure (`internal/`)
 

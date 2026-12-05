@@ -39,7 +39,7 @@ make -C ../.. tf-vars-diff   # check drift vs SSM (exit 1 == drift)
 
 ### email-parser (`lambda-src/email-parser/`)
 
-SES email -> S3 `incoming/` -> this Lambda -> verdict check -> copy raw to `archive/raw/` (SSE-KMS; skipped for virus) -> parse -> extract via OpenAI -> sanitize -> write `archive/clean/` (SSE-KMS) -> write to DynamoDB -> tag S3 object.
+SES email -> S3 `incoming/` -> this Lambda -> verdict check -> copy raw to `archive/raw/` (SSE-KMS; skipped for virus) -> stop here if SPF/DKIM/spam FAIL -> parse -> extract via OpenAI -> sanitize -> write to DynamoDB -> write `archive/clean/` (SSE-KMS; only for a new DynamoDB row) -> tag S3 object.
 
 - Entry: `cmd/handler/main.go`
 - 10 internal packages: `handler`, `archive`, `ssm`, `sanitizer`, `extractor`, `models`, `parser`, `db`, `errors`, `tagger`

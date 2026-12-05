@@ -9,7 +9,7 @@ output "s3_bucket_arn" {
 }
 
 output "archive_kms_key_arn" {
-  description = "ARN of the KMS key for archive/ and evals/. Pass it to --sse-kms-key-id and to the backfill command."
+  description = "ARN of the KMS key for archive/ and evals/. Pass it to --sse-kms-key-id and to the backfill command. Multipart uploads (aws s3 cp above 8 MB by default) are denied, because UploadPart carries no key header: raise --multipart-threshold or use s3api put-object."
   value       = module.s3.archive_kms_key_arn
 }
 
