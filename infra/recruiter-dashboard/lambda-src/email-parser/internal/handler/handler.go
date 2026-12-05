@@ -78,9 +78,10 @@ const (
 // HandleSESEvent processes an SES SimpleEmailEvent.
 //
 // It returns an error, failing the invocation so Lambda retries it asynchronously, only
-// when the event is unusable or a raw email could not be copied to archive/raw/: that
-// copy is the one artifact that can't be regenerated. Every other per-record failure is
-// counted in the Summary and logged, as before.
+// when the event is unusable, a raw email could not be copied to archive/raw/ (the one
+// artifact that can't be regenerated), or the OpenAI key couldn't be fetched for an email
+// that needs extraction. Every other per-record failure is counted in the Summary and
+// logged, as before.
 func (h *Handler) HandleSESEvent(ctx context.Context, event events.SimpleEmailEvent) (Summary, error) {
 	summary := Summary{Total: len(event.Records)}
 
@@ -112,24 +113,13 @@ func (h *Handler) HandleSESEvent(ctx context.Context, event events.SimpleEmailEv
 		return summary, err
 	}
 
-	// Lazily initialize the extractor on first invocation (or cold start)
-	if h.extractor == nil {
-		apiKey, err := h.ssmFetcher.GetSecureParameter(ctx, ssmKeyName)
-		if err != nil {
-			log.Printf("ERROR: failed to fetch OpenAI API key: %v", err)
-			summary.Failed = summary.Total
-			return summary, fmt.Errorf("failed to fetch OpenAI API key: %w", err)
-		}
-		client := extractor.NewOpenAIClient(apiKey)
-		h.extractor = extractor.NewExtractor(client)
-	}
-
 	// Process every record even if one fails fatally, then report all fatal errors.
-	// SES sends one record per event; a retry re-runs any others idempotently
-	// (the archive writes overwrite, and the DynamoDB write is conditional).
+	// SES sends one record per event; a retry re-runs any others safely: the raw copy
+	// rewrites the same bytes, and the clean record is written only by the run whose
+	// conditional DynamoDB write succeeds, so a retry can't replace it.
 	var fatalErrs []error
 	for _, record := range event.Records {
-		if err := h.processRecord(ctx, record, bucket, keyPrefix, &summary); err != nil {
+		if err := h.processRecord(ctx, record, bucket, keyPrefix, ssmKeyName, &summary); err != nil {
 			fatalErrs = append(fatalErrs, err)
 		}
 	}
@@ -145,7 +135,7 @@ func (h *Handler) HandleSESEvent(ctx context.Context, event events.SimpleEmailEv
 
 // processRecord handles a single SES event record. It returns a non-nil error only for
 // failures that must fail the invocation (see HandleSESEvent).
-func (h *Handler) processRecord(ctx context.Context, record events.SimpleEmailRecord, bucket, keyPrefix string, summary *Summary) error {
+func (h *Handler) processRecord(ctx context.Context, record events.SimpleEmailRecord, bucket, keyPrefix, ssmKeyName string, summary *Summary) error {
 	messageID := record.SES.Mail.MessageID
 	if messageID == "" {
 		log.Printf("ERROR: SES record has empty MessageID")
@@ -179,6 +169,14 @@ func (h *Handler) processRecord(ctx context.Context, record events.SimpleEmailRe
 		return nil
 	}
 
+	// The extractor is initialized only now, so an SSM failure can't keep a raw email
+	// out of the archive. The failure is fatal so Lambda retries once SSM recovers.
+	if err := h.ensureExtractor(ctx, ssmKeyName); err != nil {
+		log.Printf("ERROR: failed to fetch OpenAI API key for email %s: %v", messageID, err)
+		summary.Failed++
+		return fmt.Errorf("fetch OpenAI API key for email %s: %w", messageID, err)
+	}
+
 	// Fetch raw email from S3
 	rawEmail, err := h.fetchEmail(ctx, bucket, s3Key)
 	if err != nil {
@@ -197,8 +195,9 @@ func (h *Handler) processRecord(ctx context.Context, record events.SimpleEmailRe
 		return nil
 	}
 
-	// Extract recruiter data via OpenAI
-	extraction := h.extractor.Extract(ctx, parsed.Body)
+	// Extract recruiter data via OpenAI. extracted is false when every attempt failed and
+	// extraction is the all-"Unknown" fallback.
+	extraction, extracted := h.extractor.ExtractWithStatus(ctx, parsed.Body)
 
 	// Apply sanitization to extracted fields
 	if extraction.Phone != "" && extraction.Phone != "Unknown" {
@@ -212,13 +211,6 @@ func (h *Handler) processRecord(ctx context.Context, record events.SimpleEmailRe
 	}
 	if extraction.RecruiterLastName != "Unknown" {
 		extraction.RecruiterLastName = sanitizer.CleanName(extraction.RecruiterLastName)
-	}
-
-	// 4. Write the clean record. A failure only logs: the raw email is already in
-	// archive/raw/, and the backfill command (cmd/backfill) regenerates the record.
-	cleanRecord := archive.NewCleanRecord(messageID, parsed, &extraction, archive.ExtractionSourceLive)
-	if err := h.archiver.WriteClean(ctx, bucket, cleanRecord); err != nil {
-		log.Printf("WARNING: failed to write %s record for email %s: %v", archive.CleanPrefix, messageID, err)
 	}
 
 	// Determine parse status
@@ -258,6 +250,20 @@ func (h *Handler) processRecord(ctx context.Context, record events.SimpleEmailRe
 		h.tagFailure(ctx, bucket, s3Key, "dynamodb_write_failed")
 		summary.Failed++
 		return nil
+	}
+
+	// 4. Write the clean record, only when this run created the DynamoDB row: on a
+	// duplicate the row keeps an earlier extraction, and a fresh one here would disagree
+	// with it. A failure only logs: the raw email is already in archive/raw/, and the
+	// backfill command (cmd/backfill) regenerates the record.
+	if !result.Duplicate {
+		cleanRecord := archive.NewCleanRecord(messageID, parsed, &extraction, archive.ExtractionSourceLive)
+		if !extracted {
+			cleanRecord = archive.NewCleanRecord(messageID, parsed, nil, archive.ExtractionSourceNone)
+		}
+		if err := h.archiver.WriteClean(ctx, bucket, cleanRecord); err != nil {
+			log.Printf("WARNING: failed to write %s record for email %s: %v", archive.CleanPrefix, messageID, err)
+		}
 	}
 
 	// Tag S3 object with parse results only after successful persistence
@@ -302,6 +308,19 @@ func evaluateVerdicts(record events.SimpleEmailRecord, messageID string) verdict
 		}
 	}
 	return outcome
+}
+
+// ensureExtractor initializes the OpenAI extractor on first use (or after a cold start).
+func (h *Handler) ensureExtractor(ctx context.Context, ssmKeyName string) error {
+	if h.extractor != nil {
+		return nil
+	}
+	apiKey, err := h.ssmFetcher.GetSecureParameter(ctx, ssmKeyName)
+	if err != nil {
+		return err
+	}
+	h.extractor = extractor.NewExtractor(extractor.NewOpenAIClient(apiKey))
+	return nil
 }
 
 // fetchEmail retrieves raw email bytes from S3.

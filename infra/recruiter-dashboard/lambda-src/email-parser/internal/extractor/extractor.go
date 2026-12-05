@@ -72,6 +72,14 @@ func NewOpenAIClient(apiKey string) OpenAIClient {
 // Retries up to 3 times with exponential backoff + jitter on transient failures.
 // On retry exhaustion, returns an ExtractionResult with all fields set to "Unknown".
 func (e *Extractor) Extract(ctx context.Context, emailBody string) models.ExtractionResult {
+	result, _ := e.ExtractWithStatus(ctx, emailBody)
+	return result
+}
+
+// ExtractWithStatus is Extract, but also reports whether OpenAI returned a usable result.
+// ok is false when every attempt failed (or a non-retryable finish reason ended them) and
+// the result is the all-"Unknown" fallback rather than a real extraction.
+func (e *Extractor) ExtractWithStatus(ctx context.Context, emailBody string) (models.ExtractionResult, bool) {
 	params := openai.ChatCompletionNewParams{
 		Model: modelName,
 		Messages: []openai.ChatCompletionMessageParamUnion{
@@ -122,18 +130,18 @@ retry:
 		}
 
 		content := choice.Message.Content
-		var result models.ExtractionResult
-		if err := json.Unmarshal([]byte(content), &result); err != nil {
+		var extracted models.ExtractionResult
+		if err := json.Unmarshal([]byte(content), &extracted); err != nil {
 			log.Printf("OpenAI API attempt %d/%d: failed to parse response: %v", attempt+1, maxRetries, err)
 			sleepBackoff(ctx, attempt)
 			continue
 		}
 
-		return result
+		return extracted, true
 	}
 
 	log.Printf("OpenAI API: all %d attempts exhausted, returning Unknown result", maxRetries)
-	return models.UnknownResult()
+	return models.UnknownResult(), false
 }
 
 // sleepBackoff applies exponential backoff with jitter before the next retry attempt.

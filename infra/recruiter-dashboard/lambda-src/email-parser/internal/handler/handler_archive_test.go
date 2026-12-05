@@ -12,8 +12,10 @@ import (
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
+	dbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/aws-sdk-go-v2/service/ssm"
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
 
@@ -38,6 +40,10 @@ type archiveHarness struct {
 
 	// copyErrFor limits copyErr to one destination key; empty means every copy fails.
 	copyErrFor string
+
+	duplicate bool  // PutItem fails its condition, as when the row already exists
+	openAIErr error // returned by every OpenAI call when set
+	ssmErr    error // when set, the handler starts with no extractor and SSM fails
 
 	lastCopy *s3.CopyObjectInput
 	cleanDoc []byte
@@ -111,12 +117,18 @@ func newArchiveTestHandler(t *testing.T, hns *archiveHarness, emailBody string) 
 	dynamo := &mockDynamoDBClient{
 		putItemFn: func(ctx context.Context, params *dynamodb.PutItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
 			hns.calls = append(hns.calls, "dynamo")
+			if hns.duplicate {
+				return nil, &dbtypes.ConditionalCheckFailedException{Message: aws.String("The conditional request failed")}
+			}
 			return &dynamodb.PutItemOutput{}, nil
 		},
 	}
 	openaiMock := &mockOpenAIClient{
 		newFn: func(ctx context.Context, body openai.ChatCompletionNewParams, opts ...option.RequestOption) (*openai.ChatCompletion, error) {
 			hns.calls = append(hns.calls, "openai")
+			if hns.openAIErr != nil {
+				return nil, hns.openAIErr
+			}
 			return &openai.ChatCompletion{
 				Choices: []openai.ChatCompletionChoice{{
 					Message:      openai.ChatCompletionMessage{Content: archiveTestOpenAIResp},
@@ -130,10 +142,17 @@ func newArchiveTestHandler(t *testing.T, hns *archiveHarness, emailBody string) 
 		s3Read,
 		db.NewStore(dynamo, "test-table"),
 		tagger.NewTagger(s3Tag),
-		localssm.NewParameterFetcher(&mockSSMClient{}),
+		localssm.NewParameterFetcher(&mockSSMClient{
+			getParameterFn: func(ctx context.Context, params *ssm.GetParameterInput, optFns ...func(*ssm.Options)) (*ssm.GetParameterOutput, error) {
+				hns.calls = append(hns.calls, "ssm")
+				return nil, hns.ssmErr
+			},
+		}),
 		archive.NewArchiver(s3Archive, testArchiveKMSKeyARN),
 	)
-	h.extractor = extractor.NewExtractor(openaiMock)
+	if hns.ssmErr == nil {
+		h.extractor = extractor.NewExtractor(openaiMock)
+	}
 	return h
 }
 
@@ -196,8 +215,8 @@ func TestHandleSESEvent_RawCopyRunsBeforeParsing(t *testing.T) {
 		"copy archive/raw/order-msg",
 		"get incoming/order-msg",
 		"openai",
-		"put archive/clean/order-msg.json",
 		"dynamo",
+		"put archive/clean/order-msg.json",
 		"tag incoming/order-msg",
 	}
 	if strings.Join(hns.calls, "|") != strings.Join(want, "|") {
@@ -338,5 +357,79 @@ func TestHandleSESEvent_FatalErrorStillProcessesOtherRecords(t *testing.T) {
 	}
 	if hns.count("put archive/clean/msg-good.json") != 1 {
 		t.Errorf("msg-good should still be processed (calls %v)", hns.calls)
+	}
+}
+
+func TestHandleSESEvent_DuplicateDoesNotOverwriteCleanRecord(t *testing.T) {
+	hns := &archiveHarness{duplicate: true}
+	h := newArchiveTestHandler(t, hns, archiveTestEmail)
+
+	summary, err := h.HandleSESEvent(context.Background(), newTestSESEvent("dup-msg"))
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if summary.Duplicate != 1 {
+		t.Errorf("summary = %+v, want duplicate=1", summary)
+	}
+	if hns.count("put archive/clean/") != 0 {
+		t.Errorf("a duplicate must not rewrite the clean record (calls %v)", hns.calls)
+	}
+}
+
+func TestHandleSESEvent_OpenAIFailureRecordsNoExtraction(t *testing.T) {
+	hns := &archiveHarness{openAIErr: errors.New("OpenAI unavailable: simulated")}
+	h := newArchiveTestHandler(t, hns, archiveTestEmail)
+
+	if _, err := h.HandleSESEvent(context.Background(), newTestSESEvent("openai-fail-msg")); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	var rec archive.CleanRecord
+	if err := json.Unmarshal(hns.cleanDoc, &rec); err != nil {
+		t.Fatalf("clean record is not valid JSON: %v", err)
+	}
+	if rec.ExtractionSource != archive.ExtractionSourceNone || rec.Extraction != nil {
+		t.Errorf("extraction = %+v (%q), want none after OpenAI failed", rec.Extraction, rec.ExtractionSource)
+	}
+}
+
+func TestHandleSESEvent_SSMFailureStillArchivesRaw(t *testing.T) {
+	tests := []struct {
+		name         string
+		spam         string
+		wantErr      bool
+		wantRejected int
+		wantFailed   int
+	}{
+		{name: "rejected email needs no key", spam: "FAIL", wantErr: false, wantRejected: 1},
+		{name: "passing email fails after the copy", spam: "PASS", wantErr: true, wantFailed: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ssmErr := errors.New("ThrottlingException: simulated")
+			hns := &archiveHarness{ssmErr: ssmErr}
+			h := newArchiveTestHandler(t, hns, archiveTestEmail)
+			event := newTestSESEvent("ssm-fail-msg")
+			event.Records[0].SES.Receipt.SpamVerdict.Status = tt.spam
+
+			summary, err := h.HandleSESEvent(context.Background(), event)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if err != nil && !errors.Is(err, ssmErr) {
+				t.Errorf("error %v does not wrap the SSM error", err)
+			}
+			if hns.count("copy archive/raw/ssm-fail-msg") != 1 {
+				t.Errorf("the raw copy must run before the key lookup (calls %v)", hns.calls)
+			}
+			if summary.Rejected != tt.wantRejected || summary.Failed != tt.wantFailed {
+				t.Errorf("summary = %+v", summary)
+			}
+			for _, step := range []string{"openai", "dynamo", "put "} {
+				if hns.count(step) != 0 {
+					t.Errorf("%q ran without an extractor (calls %v)", step, hns.calls)
+				}
+			}
+		})
 	}
 }
