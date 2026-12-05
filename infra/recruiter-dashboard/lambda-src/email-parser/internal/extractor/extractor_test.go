@@ -7,6 +7,8 @@ import (
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
+
+	"github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/models"
 )
 
 // mockOpenAIClient implements OpenAIClient for testing.
@@ -185,5 +187,41 @@ func TestExtract_InvalidJSON(t *testing.T) {
 	}
 	if mock.callCount != 3 {
 		t.Errorf("expected 3 API calls (all parse failures), got %d", mock.callCount)
+	}
+}
+
+func TestExtractWithStatus(t *testing.T) {
+	tests := []struct {
+		name   string
+		err    error
+		wantOK bool
+	}{
+		{name: "usable result", err: nil, wantOK: true},
+		{name: "every attempt fails", err: fmt.Errorf("service unavailable"), wantOK: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := &mockOpenAIClient{
+				newFn: func(ctx context.Context, body openai.ChatCompletionNewParams, opts ...option.RequestOption) (*openai.ChatCompletion, error) {
+					if tt.err != nil {
+						return nil, tt.err
+					}
+					return &openai.ChatCompletion{
+						Choices: []openai.ChatCompletionChoice{{
+							Message:      openai.ChatCompletionMessage{Content: `{"recruiter_first_name":"Jane","recruiter_last_name":"Doe","recruiter_email":"jane@example.com","company":"Acme","job_title":"Engineer","phone":"","confidence":0.8}`},
+							FinishReason: "stop",
+						}},
+					}, nil
+				},
+			}
+
+			result, ok := NewExtractor(mock).ExtractWithStatus(context.Background(), "Test email")
+			if ok != tt.wantOK {
+				t.Fatalf("ok = %v, want %v", ok, tt.wantOK)
+			}
+			if !ok && result != models.UnknownResult() {
+				t.Errorf("failed extraction = %+v, want the Unknown result", result)
+			}
+		})
 	}
 }
