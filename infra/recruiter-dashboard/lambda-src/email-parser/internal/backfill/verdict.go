@@ -2,6 +2,7 @@ package backfill
 
 import (
 	"bytes"
+	"errors"
 	"net/mail"
 	"net/textproto"
 	"regexp"
@@ -43,30 +44,28 @@ var authResultRe = regexp.MustCompile(`(?i)\b(spf|dkim)=([a-z]+)`)
 //   - X-SES-Spam-Verdict and X-SES-Virus-Verdict: PASS, FAIL, GRAY or PROCESSING_FAILED.
 //   - Authentication-Results whose authserv-id is amazonses.com: spf=… and dkim=….
 //
-// Only an explicit FAIL rejects, as in the Lambda. If a verdict header appears more than
-// once (a sender can add a forged copy), any FAIL wins, so a forged PASS can never hide a
-// real virus verdict. SPF fails on spf=fail. DKIM fails when
-// at least one signature is dkim=fail and none is dkim=pass. Authentication-Results
-// headers added by other servers (for example inside forwarded mail) are ignored.
-// A message whose headers can't be read is treated as passing; the parser reports it.
-func VerdictFromHeaders(raw []byte) Verdict {
+// Only an explicit FAIL rejects, as in the Lambda. SES prepends its headers, so only the
+// first copy of each verdict header and the first amazonses.com Authentication-Results are
+// read: SES doesn't strip copies a sender put in their own message, and those always come
+// after SES's. SPF fails on spf=fail. DKIM fails when at least one signature is dkim=fail
+// and none is dkim=pass. Authentication-Results headers added by other servers (for
+// example inside forwarded mail) are ignored.
+//
+// It returns ErrUnreadableHeaders when the header block can't be parsed: a verdict that
+// can't be read is never taken as a pass, since a virus FAIL may be among the headers.
+func VerdictFromHeaders(raw []byte) (Verdict, error) {
 	msg, err := mail.ReadMessage(bytes.NewReader(raw))
 	if err != nil {
-		return VerdictPass
+		return VerdictPass, ErrUnreadableHeaders
 	}
 
-	if anyFail(msg.Header, "X-SES-Virus-Verdict") {
-		return VerdictVirus
+	if firstIsFail(msg.Header, "X-SES-Virus-Verdict") {
+		return VerdictVirus, nil
 	}
 
-	rejected := anyFail(msg.Header, "X-SES-Spam-Verdict")
+	rejected := firstIsFail(msg.Header, "X-SES-Spam-Verdict")
 
-	for _, value := range msg.Header["Authentication-Results"] {
-		authservID, _, _ := strings.Cut(strings.TrimSpace(value), ";")
-		if !strings.EqualFold(strings.TrimSpace(authservID), "amazonses.com") {
-			continue
-		}
-
+	if value, ok := firstSESAuthResults(msg.Header); ok {
 		dkimPass, dkimFail := false, false
 		for _, m := range authResultRe.FindAllStringSubmatch(value, -1) {
 			method, result := strings.ToLower(m[1]), strings.ToLower(m[2])
@@ -85,17 +84,30 @@ func VerdictFromHeaders(raw []byte) Verdict {
 	}
 
 	if rejected {
-		return VerdictRejected
+		return VerdictRejected, nil
 	}
-	return VerdictPass
+	return VerdictPass, nil
 }
 
-// anyFail reports whether any value of the named header is FAIL (case-insensitive).
-func anyFail(h mail.Header, name string) bool {
-	for _, v := range h[textproto.CanonicalMIMEHeaderKey(name)] {
-		if strings.EqualFold(strings.TrimSpace(v), "FAIL") {
-			return true
+// ErrUnreadableHeaders means a message's header block couldn't be parsed. Its text never
+// includes the headers, so it is safe to print.
+var ErrUnreadableHeaders = errors.New("unreadable headers")
+
+// firstIsFail reports whether the first value of the named header is FAIL
+// (case-insensitive). Later copies were written by the sender, not SES.
+func firstIsFail(h mail.Header, name string) bool {
+	values := h[textproto.CanonicalMIMEHeaderKey(name)]
+	return len(values) > 0 && strings.EqualFold(strings.TrimSpace(values[0]), "FAIL")
+}
+
+// firstSESAuthResults returns the first Authentication-Results value whose authserv-id
+// is amazonses.com. Later ones with that id were written by the sender.
+func firstSESAuthResults(h mail.Header) (string, bool) {
+	for _, value := range h["Authentication-Results"] {
+		authservID, _, _ := strings.Cut(strings.TrimSpace(value), ";")
+		if strings.EqualFold(strings.TrimSpace(authservID), "amazonses.com") {
+			return value, true
 		}
 	}
-	return false
+	return "", false
 }

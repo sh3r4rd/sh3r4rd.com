@@ -19,6 +19,7 @@ import (
 	dbtypes "github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 
 	"github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/archive"
 )
@@ -144,6 +145,11 @@ func (f *fakeS3) PutObject(ctx context.Context, in *s3.PutObjectInput, optFns ..
 	key := aws.ToString(in.Key)
 	if err := f.putErr[key]; err != nil {
 		return nil, err
+	}
+	if aws.ToString(in.IfNoneMatch) == "*" {
+		if _, exists := f.objects[key]; exists {
+			return nil, &smithy.GenericAPIError{Code: "PreconditionFailed"}
+		}
 	}
 	body, err := io.ReadAll(in.Body)
 	if err != nil {
@@ -399,6 +405,44 @@ func TestRun_ReconcileSkipsVirusFlaggedMail(t *testing.T) {
 	}
 }
 
+func TestRun_ReconcileNeverCopiesMailWithUnreadableHeaders(t *testing.T) {
+	fs := newFakeS3()
+	fs.put("incoming/garbled", withHeaders("X-SES-Virus-Verdict: FAIL\r\nno-colon-line here\r\n", fixtureEmails(t)["msg-direct-email"]))
+
+	res, err := newS3Runner(fs, &fakeDynamoDB{}, Options{Reconcile: true}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := fs.objects["archive/raw/garbled"]; ok {
+		t.Error("an email whose verdict can't be read must not be copied to archive/raw/")
+	}
+	if res.Copied != 0 || len(res.Failures) != 1 || res.Failures[0] != (Failure{Key: "incoming/garbled", Reason: "unreadable headers"}) {
+		t.Errorf("result = %+v, want incoming/garbled reported as unreadable headers", res)
+	}
+}
+
+func TestRun_ReconcileCopiesMailOverTheParseLimit(t *testing.T) {
+	fs := newFakeS3()
+	big := withHeaders("X-SES-Virus-Verdict: PASS\r\n", fixtureEmails(t)["msg-direct-email"])
+	big = append(big, bytes.Repeat([]byte("x"), maxEmailBytes)...)
+	fs.put("incoming/big", big)
+
+	res, err := newS3Runner(fs, &fakeDynamoDB{}, Options{Reconcile: true}).Run(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Copied != 1 {
+		t.Errorf("reconcile counts = %+v, want the oversized email copied (the Lambda copies any size)", res)
+	}
+	if obj, ok := fs.objects["archive/raw/big"]; !ok || len(obj.body) != len(big) {
+		t.Fatal("archive/raw/big missing or truncated")
+	}
+	// It still can't be parsed, so the backfill phase reports it.
+	if len(res.Failures) != 1 || res.Failures[0].Key != "archive/raw/big" || res.Failures[0].Reason != errTooLarge.Error() {
+		t.Errorf("failures = %+v, want archive/raw/big too large", res.Failures)
+	}
+}
+
 func TestRun_CountsRejectedAndFailures(t *testing.T) {
 	fs := newFakeS3()
 	emails := fixtureEmails(t)
@@ -438,6 +482,86 @@ func TestRun_CountsRejectedAndFailures(t *testing.T) {
 	parseableRaw := res.RawCount // nested/key isn't a message id, so it isn't counted
 	if cleanCount != parseableRaw-res.Rejected-3 {
 		t.Errorf("clean=%d, raw=%d, rejected=%d, per-object failures=3", cleanCount, parseableRaw, res.Rejected)
+	}
+}
+
+// staleSink is an S3Sink whose listing missed a record written since: the Lambda
+// finishing an email while the backfill runs.
+type staleSink struct{ *S3Sink }
+
+func (staleSink) Existing(ctx context.Context) (map[string]bool, error) {
+	return map[string]bool{}, nil
+}
+
+func TestRun_NeverReplacesARecordWrittenAfterTheListing(t *testing.T) {
+	fs := newFakeS3()
+	fs.put("archive/raw/abc", fixtureEmails(t)["msg-direct-email"])
+	live := []byte(`{"extraction_source":"live"}`)
+	fs.put("archive/clean/abc.json", live)
+
+	for _, force := range []bool{false, true} {
+		fs.objects["archive/clean/abc.json"] = &fakeObject{body: live}
+		archiver := archive.NewArchiver(fs, testKeyARN)
+		sink := staleSink{NewS3Sink(fs, archiver, testBucket)}
+		runner := NewRunner(fs, &fakeDynamoDB{}, archiver, sink, Options{
+			Bucket: testBucket, Table: testTable, IncomingPrefix: "incoming/", Force: force,
+		})
+
+		res, err := runner.Run(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		replaced := !bytes.Equal(fs.objects["archive/clean/abc.json"].body, live)
+		if force != replaced {
+			t.Errorf("force=%t: live record replaced = %t", force, replaced)
+		}
+		if !force && (res.SkippedExisting != 1 || res.Written != 0 || len(res.Failures) != 0) {
+			t.Errorf("force=false: result = %+v, want the record skipped as existing", res)
+		}
+	}
+}
+
+func TestDirSink_WriteWithoutOverwriteKeepsTheFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "abc.json")
+	if err := os.WriteFile(path, []byte("live"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec := archive.CleanRecord{MessageID: "abc"}
+
+	if err := NewDirSink(dir).Write(context.Background(), rec, false); !errors.Is(err, ErrRecordExists) {
+		t.Fatalf("Write() error = %v, want ErrRecordExists", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != "live" {
+		t.Errorf("file replaced: %q", got)
+	}
+}
+
+func TestDirSink_OverwriteMakesTheFilePrivate(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "abc.json")
+	if err := os.WriteFile(path, []byte("old"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(path, 0o644); err != nil { // in case the umask narrowed it
+		t.Fatal(err)
+	}
+
+	if err := NewDirSink(dir).Write(context.Background(), archive.CleanRecord{MessageID: "abc"}, true); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v, want 0600 after a --force rewrite", info.Mode().Perm())
+	}
+	if got, _ := os.ReadFile(path); string(got) == "old" {
+		t.Error("file not replaced")
+	}
+	if entries, _ := os.ReadDir(dir); len(entries) != 1 {
+		t.Errorf("dir holds %d entries, want only abc.json (no temp files left)", len(entries))
 	}
 }
 

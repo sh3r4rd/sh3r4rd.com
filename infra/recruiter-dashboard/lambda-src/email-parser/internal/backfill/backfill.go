@@ -26,8 +26,13 @@ import (
 	"github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/parser"
 )
 
-// maxEmailBytes matches the Lambda's limit (handler.maxEmailBytes).
+// maxEmailBytes matches the Lambda's limit (handler.maxEmailBytes). It applies only to
+// emails the backfill parses: reconcile copies an email whatever its size, as the Lambda does.
 const maxEmailBytes = 10 * 1024 * 1024
+
+// maxHeaderBytes is how much of an incoming/ email reconcile reads to check its verdict.
+// SES writes its verdict headers at the top of the message.
+const maxHeaderBytes = 1024 * 1024
 
 // S3API is the subset of the S3 API the backfill reads with.
 type S3API interface {
@@ -49,9 +54,14 @@ type RawCopier interface {
 type CleanSink interface {
 	// Existing returns the message ids that already have a clean record.
 	Existing(ctx context.Context) (map[string]bool, error)
-	// Write stores one record, replacing any existing one.
-	Write(ctx context.Context, rec archive.CleanRecord) error
+	// Write stores one record. With overwrite false it never replaces an existing record,
+	// even one written after Existing was called, and returns ErrRecordExists instead.
+	Write(ctx context.Context, rec archive.CleanRecord, overwrite bool) error
 }
+
+// ErrRecordExists is returned by CleanSink.Write when overwrite is false and the record
+// already exists.
+var ErrRecordExists = archive.ErrCleanExists
 
 // Options controls a run.
 type Options struct {
@@ -161,12 +171,21 @@ func (r *Runner) reconcile(ctx context.Context, rawIDs map[string]bool, sources 
 		res.MissingFromRaw++
 		incomingKey := r.opts.IncomingPrefix + id
 
-		raw, err := r.getObject(ctx, incomingKey)
+		// Only the start of the email is read: the verdict headers are all reconcile needs,
+		// and an email over maxEmailBytes must still be copied.
+		head, err := r.getHead(ctx, incomingKey)
 		if err != nil {
 			res.Failures = append(res.Failures, Failure{Key: incomingKey, Reason: describeErr(err)})
 			continue
 		}
-		if VerdictFromHeaders(raw) == VerdictVirus {
+		// Unreadable headers might hide a virus FAIL, and archive/raw/ can't be deleted
+		// from, so such an email is reported and left in incoming/.
+		verdict, err := VerdictFromHeaders(head)
+		if err != nil {
+			res.Failures = append(res.Failures, Failure{Key: incomingKey, Reason: describeErr(err)})
+			continue
+		}
+		if verdict == VerdictVirus {
 			res.SkippedVirus++
 			continue
 		}
@@ -195,7 +214,12 @@ func (r *Runner) backfillOne(ctx context.Context, id, sourceKey string, res *Res
 	}
 
 	// Same rule as the Lambda: anything SES rejected is never parsed.
-	if VerdictFromHeaders(raw) != VerdictPass {
+	verdict, err := VerdictFromHeaders(raw)
+	if err != nil {
+		res.Failures = append(res.Failures, Failure{Key: sourceKey, Reason: describeErr(err)})
+		return
+	}
+	if verdict != VerdictPass {
 		res.Rejected++
 		return
 	}
@@ -214,7 +238,14 @@ func (r *Runner) backfillOne(ctx context.Context, id, sourceKey string, res *Res
 
 	rec := archive.NewCleanRecord(id, parsed, extraction, source)
 	if !r.opts.DryRun {
-		if err := r.sink.Write(ctx, rec); err != nil {
+		// Without Force the write only creates: the Lambda may have written the live record
+		// since Existing was listed, and that record must win.
+		err := r.sink.Write(ctx, rec, r.opts.Force)
+		if errors.Is(err, ErrRecordExists) {
+			res.SkippedExisting++
+			return
+		}
+		if err != nil {
 			res.Failures = append(res.Failures, Failure{Key: archive.CleanKey(id), Reason: describeErr(err)})
 			return
 		}
@@ -342,6 +373,25 @@ func (r *Runner) getObject(ctx context.Context, key string) ([]byte, error) {
 
 var errTooLarge = errors.New("object exceeds 10 MB")
 
+// getHead returns at most the first maxHeaderBytes of an object, whatever its size.
+func (r *Runner) getHead(ctx context.Context, key string) ([]byte, error) {
+	out, err := r.s3.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: aws.String(r.opts.Bucket),
+		Key:    aws.String(key),
+		Range:  aws.String(fmt.Sprintf("bytes=0-%d", maxHeaderBytes-1)),
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer out.Body.Close()
+
+	data, err := io.ReadAll(io.LimitReader(out.Body, maxHeaderBytes))
+	if err != nil {
+		return nil, fmt.Errorf("read object body: %w", err)
+	}
+	return data, nil
+}
+
 // describeErr reduces an error to a reason that's safe to print: parser errors can
 // quote a malformed header line, so only their operation name is kept.
 func describeErr(err error) string {
@@ -361,6 +411,9 @@ func describeErr(err error) string {
 	}
 	if errors.Is(err, errTooLarge) {
 		return errTooLarge.Error()
+	}
+	if errors.Is(err, ErrUnreadableHeaders) {
+		return ErrUnreadableHeaders.Error()
 	}
 	return reason
 }
@@ -415,9 +468,13 @@ func (s *S3Sink) Existing(ctx context.Context) (map[string]bool, error) {
 	return ids, err
 }
 
-// Write stores rec at archive/clean/{id}.json.
-func (s *S3Sink) Write(ctx context.Context, rec archive.CleanRecord) error {
-	return s.archiver.WriteClean(ctx, s.bucket, rec)
+// Write stores rec at archive/clean/{id}.json. With overwrite false the put is
+// conditional (If-None-Match: *).
+func (s *S3Sink) Write(ctx context.Context, rec archive.CleanRecord, overwrite bool) error {
+	if overwrite {
+		return s.archiver.WriteClean(ctx, s.bucket, rec)
+	}
+	return s.archiver.WriteCleanIfAbsent(ctx, s.bucket, rec)
 }
 
 // DirSink writes clean records as {id}.json files in a local directory, for a run that
@@ -448,8 +505,9 @@ func (d *DirSink) Existing(ctx context.Context) (map[string]bool, error) {
 	return ids, err
 }
 
-// Write stores rec as {id}.json, readable only by the current user.
-func (d *DirSink) Write(ctx context.Context, rec archive.CleanRecord) error {
+// Write stores rec as {id}.json, readable only by the current user. With overwrite false
+// an existing file is kept and ErrRecordExists is returned.
+func (d *DirSink) Write(ctx context.Context, rec archive.CleanRecord, overwrite bool) error {
 	if err := archive.ValidateMessageID(rec.MessageID); err != nil {
 		return err
 	}
@@ -457,5 +515,44 @@ func (d *DirSink) Write(ctx context.Context, rec archive.CleanRecord) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(d.dir, rec.MessageID+".json"), body, 0o600)
+	path := filepath.Join(d.dir, rec.MessageID+".json")
+	if overwrite {
+		return replaceFile(d.dir, path, body)
+	}
+
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if errors.Is(err, os.ErrExist) {
+		return ErrRecordExists
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(body); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+// replaceFile writes body to a new 0600 file in dir and renames it over path. Writing
+// path in place would keep an existing file's mode, which may let other users read it.
+func replaceFile(dir, path string, body []byte) error {
+	tmp, err := os.CreateTemp(dir, ".backfill-*.tmp") // CreateTemp makes the file 0600
+	if err != nil {
+		return err
+	}
+	if _, err := tmp.Write(body); err != nil {
+		tmp.Close()
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	if err := os.Rename(tmp.Name(), path); err != nil {
+		os.Remove(tmp.Name())
+		return err
+	}
+	return nil
 }

@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
+	"github.com/aws/smithy-go"
 
 	perrors "github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/errors"
 	"github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/models"
@@ -265,6 +266,41 @@ func TestWriteClean(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWriteCleanIfAbsent(t *testing.T) {
+	rec := NewCleanRecord("abc123", testParsedEmail(), nil, ExtractionSourceNone)
+
+	t.Run("sets If-None-Match", func(t *testing.T) {
+		mock := &mockS3Client{}
+		if err := NewArchiver(mock, testKeyARN).WriteCleanIfAbsent(context.Background(), "test-bucket", rec); err != nil {
+			t.Fatal(err)
+		}
+		if aws.ToString(mock.lastPut.IfNoneMatch) != "*" {
+			t.Errorf("IfNoneMatch = %q, want *", aws.ToString(mock.lastPut.IfNoneMatch))
+		}
+		if aws.ToString(mock.lastPut.SSEKMSKeyId) != testKeyARN {
+			t.Errorf("SSEKMSKeyId = %q, want the key ARN", aws.ToString(mock.lastPut.SSEKMSKeyId))
+		}
+	})
+
+	t.Run("PreconditionFailed is ErrCleanExists", func(t *testing.T) {
+		mock := &mockS3Client{putErr: &smithy.GenericAPIError{Code: "PreconditionFailed"}}
+		err := NewArchiver(mock, testKeyARN).WriteCleanIfAbsent(context.Background(), "test-bucket", rec)
+		if !errors.Is(err, ErrCleanExists) {
+			t.Errorf("error = %v, want ErrCleanExists", err)
+		}
+	})
+
+	t.Run("WriteClean never sets If-None-Match", func(t *testing.T) {
+		mock := &mockS3Client{}
+		if err := NewArchiver(mock, testKeyARN).WriteClean(context.Background(), "test-bucket", rec); err != nil {
+			t.Fatal(err)
+		}
+		if mock.lastPut.IfNoneMatch != nil {
+			t.Errorf("IfNoneMatch = %q, want unset (the Lambda's live record replaces a backfilled one)", aws.ToString(mock.lastPut.IfNoneMatch))
+		}
+	})
 }
 
 func TestNewCleanRecord(t *testing.T) {
