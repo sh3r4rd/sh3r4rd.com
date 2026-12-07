@@ -14,6 +14,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
@@ -119,8 +120,24 @@ func (a *Archiver) CopyRaw(ctx context.Context, bucket, sourceKey, messageID str
 	return nil
 }
 
-// WriteClean writes rec to archive/clean/{rec.MessageID}.json, encrypted with the archive key.
+// ErrCleanExists is returned (wrapped in a StorageError) by WriteCleanIfAbsent when the
+// record already exists.
+var ErrCleanExists = errors.New("clean record already exists")
+
+// WriteClean writes rec to archive/clean/{rec.MessageID}.json, encrypted with the archive
+// key, replacing any existing record.
 func (a *Archiver) WriteClean(ctx context.Context, bucket string, rec CleanRecord) error {
+	return a.writeClean(ctx, bucket, rec, false)
+}
+
+// WriteCleanIfAbsent is WriteClean, except that it never replaces a record: S3 checks for
+// one in the same request (If-None-Match: *), so a record written after the caller looked
+// is kept. It returns ErrCleanExists when there is one.
+func (a *Archiver) WriteCleanIfAbsent(ctx context.Context, bucket string, rec CleanRecord) error {
+	return a.writeClean(ctx, bucket, rec, true)
+}
+
+func (a *Archiver) writeClean(ctx context.Context, bucket string, rec CleanRecord, ifAbsent bool) error {
 	if err := ValidateMessageID(rec.MessageID); err != nil {
 		return &perrors.StorageError{Op: "archive_clean_write", Err: err}
 	}
@@ -130,7 +147,7 @@ func (a *Archiver) WriteClean(ctx context.Context, bucket string, rec CleanRecor
 		return &perrors.StorageError{Op: "archive_clean_write", Err: err}
 	}
 
-	_, err = a.client.PutObject(ctx, &s3.PutObjectInput{
+	in := &s3.PutObjectInput{
 		Bucket:               aws.String(bucket),
 		Key:                  aws.String(CleanKey(rec.MessageID)),
 		Body:                 bytes.NewReader(body),
@@ -138,8 +155,16 @@ func (a *Archiver) WriteClean(ctx context.Context, bucket string, rec CleanRecor
 		ServerSideEncryption: types.ServerSideEncryptionAwsKms,
 		SSEKMSKeyId:          aws.String(a.kmsKeyARN),
 		BucketKeyEnabled:     aws.Bool(false),
-	})
+	}
+	if ifAbsent {
+		in.IfNoneMatch = aws.String("*")
+	}
+	_, err = a.client.PutObject(ctx, in)
 	if err != nil {
+		var apiErr interface{ ErrorCode() string }
+		if ifAbsent && errors.As(err, &apiErr) && apiErr.ErrorCode() == "PreconditionFailed" {
+			err = ErrCleanExists
+		}
 		return &perrors.StorageError{Op: "archive_clean_write", Err: err}
 	}
 	return nil
