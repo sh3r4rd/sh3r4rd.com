@@ -220,11 +220,7 @@ func (h *Handler) processRecord(ctx context.Context, record events.SimpleEmailRe
 	}
 
 	// Build the RecruiterEmail model
-	now := time.Now().UTC()
-	receivedAt := parsed.Date
-	if receivedAt.IsZero() {
-		receivedAt = now
-	}
+	receivedAt := receivedAtFor(parsed.Date, record.SES.Mail.Timestamp)
 	email := &models.RecruiterEmail{
 		ID:         messageID,
 		ReceivedAt: receivedAt,
@@ -308,6 +304,20 @@ func evaluateVerdicts(record events.SimpleEmailRecord, messageID string) verdict
 		}
 	}
 	return outcome
+}
+
+// receivedAtFor picks the received_at sort key: the email's Date header, else the time SES
+// received it (the event's mail timestamp), else now. The SES timestamp is the same on
+// every delivery of an event, so a retry of an email without a parseable Date still hits
+// the conditional DynamoDB write as a duplicate and can't replace its archive/clean record.
+func receivedAtFor(date, sesTimestamp time.Time) time.Time {
+	if !date.IsZero() {
+		return date
+	}
+	if !sesTimestamp.IsZero() {
+		return sesTimestamp.UTC()
+	}
+	return time.Now().UTC()
 }
 
 // ensureExtractor initializes the OpenAI extractor on first use (or after a cold start).

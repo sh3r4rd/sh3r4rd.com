@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/aws/aws-lambda-go/events"
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -44,6 +45,8 @@ type archiveHarness struct {
 	duplicate bool  // PutItem fails its condition, as when the row already exists
 	openAIErr error // returned by every OpenAI call when set
 	ssmErr    error // when set, the handler starts with no extractor and SSM fails
+
+	receivedAts []string // received_at of every DynamoDB PutItem, in order
 
 	lastCopy *s3.CopyObjectInput
 	cleanDoc []byte
@@ -117,6 +120,9 @@ func newArchiveTestHandler(t *testing.T, hns *archiveHarness, emailBody string) 
 	dynamo := &mockDynamoDBClient{
 		putItemFn: func(ctx context.Context, params *dynamodb.PutItemInput, optFns ...func(*dynamodb.Options)) (*dynamodb.PutItemOutput, error) {
 			hns.calls = append(hns.calls, "dynamo")
+			if v, ok := params.Item["received_at"].(*dbtypes.AttributeValueMemberS); ok {
+				hns.receivedAts = append(hns.receivedAts, v.Value)
+			}
 			if hns.duplicate {
 				return nil, &dbtypes.ConditionalCheckFailedException{Message: aws.String("The conditional request failed")}
 			}
@@ -374,6 +380,65 @@ func TestHandleSESEvent_DuplicateDoesNotOverwriteCleanRecord(t *testing.T) {
 	if hns.count("put archive/clean/") != 0 {
 		t.Errorf("a duplicate must not rewrite the clean record (calls %v)", hns.calls)
 	}
+}
+
+func TestHandleSESEvent_RetryWithoutDateKeepsReceivedAt(t *testing.T) {
+	const noDateEmail = "From: test@test.com\r\nTo: me@test.com\r\nSubject: Test\r\n\r\nHello, this is a test email."
+	sesTime := time.Date(2026, 3, 3, 10, 0, 0, 0, time.UTC)
+
+	hns := &archiveHarness{}
+	h := newArchiveTestHandler(t, hns, noDateEmail)
+	event := newTestSESEvent("no-date-msg")
+	event.Records[0].SES.Mail.Timestamp = sesTime
+
+	// The same event delivered twice, as on a Lambda retry.
+	for i := 0; i < 2; i++ {
+		if _, err := h.HandleSESEvent(context.Background(), event); err != nil {
+			t.Fatalf("delivery %d: unexpected error: %v", i+1, err)
+		}
+	}
+
+	if len(hns.receivedAts) != 2 {
+		t.Fatalf("got %d DynamoDB writes, want 2 (calls %v)", len(hns.receivedAts), hns.calls)
+	}
+	if hns.receivedAts[0] != hns.receivedAts[1] {
+		t.Errorf("received_at differs between deliveries (%q, %q): a retry would get a new row and replace the clean record",
+			hns.receivedAts[0], hns.receivedAts[1])
+	}
+	if want := sesTime.Format(time.RFC3339); !strings.HasPrefix(hns.receivedAts[0], want[:19]) {
+		t.Errorf("received_at = %q, want the SES timestamp %s", hns.receivedAts[0], want)
+	}
+}
+
+func TestReceivedAtFor(t *testing.T) {
+	date := time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)
+	sesTime := time.Date(2026, 3, 3, 10, 0, 0, 0, time.FixedZone("x", 3600))
+
+	tests := []struct {
+		name    string
+		date    time.Time
+		sesTime time.Time
+		want    time.Time
+	}{
+		{"Date header wins", date, sesTime, date},
+		{"no Date: SES timestamp, in UTC", time.Time{}, sesTime, sesTime.UTC()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := receivedAtFor(tt.date, tt.sesTime)
+			if !got.Equal(tt.want) || got.Location() != tt.want.Location() {
+				t.Errorf("receivedAtFor = %v, want %v", got, tt.want)
+			}
+		})
+	}
+
+	t.Run("neither: now", func(t *testing.T) {
+		before := time.Now().UTC()
+		got := receivedAtFor(time.Time{}, time.Time{})
+		if got.Before(before) || got.After(time.Now().UTC()) {
+			t.Errorf("receivedAtFor = %v, want about now", got)
+		}
+	})
 }
 
 func TestHandleSESEvent_OpenAIFailureRecordsNoExtraction(t *testing.T) {
