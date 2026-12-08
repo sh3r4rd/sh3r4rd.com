@@ -16,6 +16,10 @@ cd lambda-src/api-handler && RECRUITER_TABLE=test CORS_ALLOW_ORIGIN=http://local
 # Lambda builds
 make -C ../.. build-lambdas
 
+# Backfill archive/clean/ from archive/raw/ (local CLI, never deployed; prints counts only)
+cd lambda-src/email-parser && go run ./cmd/backfill --bucket <bucket> --table <table> --dry-run --reconcile
+cd lambda-src/email-parser && go run ./cmd/backfill --bucket <bucket> --table <table> --kms-key-arn <full key ARN> --reconcile
+
 # Terraform
 terraform init
 terraform validate
@@ -40,7 +44,7 @@ make -C ../.. tf-vars-diff   # check drift vs SSM (exit 1 == drift)
 
 ## Email Parsing Pipeline
 
-SES receives email → stores raw email in S3 → triggers email-parser Lambda → parses with `internal/parser` → extracts recruiter data via OpenAI (`internal/extractor`) → sanitizes fields (`internal/sanitizer`) → writes to DynamoDB (`internal/db`) → tags S3 object (`internal/tagger`)
+SES receives email → stores raw email in S3 (`incoming/`) → triggers email-parser Lambda → checks SES verdicts → copies the raw email to `archive/raw/` (`internal/archive`, SSE-KMS; skipped for virus) → stops here if SPF, DKIM or spam FAILed → parses with `internal/parser` → extracts recruiter data via OpenAI (`internal/extractor`) → sanitizes fields (`internal/sanitizer`) → writes to DynamoDB (`internal/db`) → writes `archive/clean/` (`internal/archive`; only for a new DynamoDB row) → tags S3 object (`internal/tagger`)
 
 ## DynamoDB Schema
 
@@ -53,13 +57,14 @@ SES receives email → stores raw email in S3 → triggers email-parser Lambda �
 
 | Module | Purpose |
 |--------|---------|
-| `modules/s3` | Email storage bucket (AES-256, 30-day lifecycle) |
+| `modules/s3` | Email storage bucket (AES-256 default, SSE-C blocked), archive KMS key, `incoming/` expiry, `archive/` Intelligent-Tiering |
 | `modules/dynamodb` | Recruiter emails table + GSIs |
 | `modules/lambda` | Lambda function deployment (arm64) |
 | `modules/iam` | Roles, policies, log group ARN construction |
 | `modules/ses` | Email receiving on `inbox.sh3r4rd.com` |
 | `modules/api-gateway` | REST API at `dashboard-api.sh3r4rd.com` |
-| `modules/monitoring` | CloudWatch alarms, budget alerts via SNS |
+| `modules/monitoring` | CloudWatch alarms, SNS alerts topic (email subscription) |
+| `modules/budget` | Monthly AWS Budget (50/80/100% alerts) + Bedrock Cost Anomaly Detection, both via the alerts topic |
 
 ## Terraform Conventions
 

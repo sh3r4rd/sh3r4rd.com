@@ -39,11 +39,11 @@ make -C ../.. tf-vars-diff   # check drift vs SSM (exit 1 == drift)
 
 ### email-parser (`lambda-src/email-parser/`)
 
-SES email -> S3 -> this Lambda -> parse -> extract via OpenAI -> sanitize -> write to DynamoDB -> tag S3 object.
+SES email -> S3 `incoming/` -> this Lambda -> verdict check -> copy raw to `archive/raw/` (SSE-KMS; skipped for virus) -> stop here if SPF/DKIM/spam FAIL -> parse -> extract via OpenAI -> sanitize -> write to DynamoDB -> write `archive/clean/` (SSE-KMS; only for a new DynamoDB row) -> tag S3 object.
 
-- Entry: `cmd/handler/main.go`
-- 9 internal packages: `handler`, `ssm`, `sanitizer`, `extractor`, `models`, `parser`, `db`, `errors`, `tagger`
-- Env vars: `RECRUITER_TABLE`, `EMAIL_BUCKET`, `S3_KEY_PREFIX`, `SSM_OPENAI_KEY_NAME`
+- Entry: `cmd/handler/main.go` (Lambda); `cmd/backfill/main.go` is a local CLI that regenerates `archive/clean/` from `archive/raw/` (`--reconcile`, `--force`, `--dry-run`, `--out-dir`), never deployed
+- 11 internal packages: `handler`, `archive`, `backfill`, `ssm`, `sanitizer`, `extractor`, `models`, `parser`, `db`, `errors`, `tagger`
+- Env vars: `RECRUITER_TABLE`, `EMAIL_BUCKET`, `S3_KEY_PREFIX`, `SSM_OPENAI_KEY_NAME`, `ARCHIVE_KMS_KEY_ARN` (full ARN of the archive KMS key)
 
 ### api-handler (`lambda-src/api-handler/`)
 
@@ -55,7 +55,7 @@ REST API serving anonymized recruiter data. PII is stripped from all responses.
 
 ## Terraform Modules
 
-7 modules in `modules/`: s3, dynamodb, lambda, iam, ses, api-gateway, monitoring.
+8 modules in `modules/`: s3, dynamodb, lambda, iam, ses, api-gateway, monitoring, budget.
 
 Module pattern: `main.tf`, `variables.tf`, `outputs.tf`. Use `snake_case`. Add `description` to all variables/outputs. No hardcoded ARNs. IAM constructs log group ARNs from function names to avoid circular deps.
 

@@ -8,6 +8,7 @@ studying for the **AWS Certified Generative AI Developer – Professional (AIP-C
 | [`PLAN.md`](PLAN.md) | The week-by-week plan: build tasks, exam skills, study, definition of done |
 | [`EXAM-COVERAGE.md`](EXAM-COVERAGE.md) | Every AIP-C01 skill (98 of them) mapped to the week that exercises it, or marked study-only |
 | [`DECISIONS.md`](DECISIONS.md) | Architecture decisions, each with the alternatives and why they lost |
+| [`WA-GENAI-LENS.md`](WA-GENAI-LENS.md) | The Well-Architected Generative AI Lens review of the target architecture: risk counts and every answer (high-risk findings in D-14) |
 | [`TRACKING.md`](TRACKING.md) | How the plan is tracked in a GitHub Project with milestones and issues, plus the next steps |
 | [`JOURNAL.md`](JOURNAL.md) | A weekly log template. It becomes the raw material for the case study in week 12 |
 
@@ -105,7 +106,7 @@ own experience documents, never recruiter email text.** See `DECISIONS.md` § D-
 - **Spend is capped in code and alarmed in AWS.** A public LLM endpoint without both is a bill
   waiting to happen. See week 1 (budgets) and week 9 (the per-day kill switch).
 - **Conventional commits and the existing branch model** (epic branch → `feat/{n}-{slug}` PRs,
-  tracked in GitHub Issues, per `.claude/plans/implementation-notes.md`).
+  tracked in GitHub Issues, per D-13 in `DECISIONS.md`).
 
 ## Where code will live
 

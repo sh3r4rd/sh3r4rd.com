@@ -44,6 +44,15 @@ Only the dashboard API actually *requires* this: it sends `Access-Control-Allow-
 - **Run email-parser tests (verbose + race):** `cd infra/recruiter-dashboard/lambda-src/email-parser && go test -v -race ./...`
 - **Run api-handler tests:** `cd infra/recruiter-dashboard/lambda-src/api-handler && RECRUITER_TABLE=test CORS_ALLOW_ORIGIN=http://localhost DATE_INDEX_NAME=date-index AWS_ACCESS_KEY_ID=test AWS_SECRET_ACCESS_KEY=test AWS_REGION=us-east-1 go test -v -race ./...`
 - **Run all CI checks locally:** `make ci`
+- **Backfill `archive/clean/` (run by hand):** from `infra/recruiter-dashboard/lambda-src/email-parser`, `go run ./cmd/backfill --bucket <bucket> --table <table> --kms-key-arn "$(terraform -chdir=../.. output -raw archive_kms_key_arn)" [--reconcile] [--force]`. Use `--dry-run` to preview (writes nothing) and `--out-dir <dir>` to write records locally instead of the bucket. Run `--reconcile` after any `email-parser-errors` alarm and before each weekly `JOURNAL.md` entry: it copies `incoming/` emails missing from `archive/raw/` before `incoming/` expires. Prints counts and failing keys only
+
+### Evals (Python, `infra/recruiter-dashboard/evals/`)
+
+Managed with **uv** (`brew install uv`); see `infra/recruiter-dashboard/evals/README.md`.
+
+- **Install:** `cd infra/recruiter-dashboard/evals && uv sync`
+- **Tests (synthetic data only):** `cd infra/recruiter-dashboard/evals && uv run pytest`
+- **Data-quality report:** `cd infra/recruiter-dashboard/evals && uv run data-quality --clean-s3-bucket <bucket> --table <table>` → `reports/data-quality.md` (aggregates only; read it before committing)
 
 ### Infrastructure (Terraform)
 
@@ -75,20 +84,20 @@ All three targets prompt before overwriting anything. For non-interactive use, s
 
 ### Infrastructure (`infra/recruiter-dashboard/`)
 
-- **Terraform >= 1.5.0** with **AWS provider >= 5.31.0**
-- Directory structure: root module + 7 modules: `modules/s3`, `modules/dynamodb`, `modules/lambda`, `modules/iam`, `modules/ses`, `modules/api-gateway`, `modules/monitoring`
-- Local state (single-developer project)
+- **Terraform >= 1.10.0** with **AWS provider >= 6.22.0** (lock file pins 6.34.0)
+- Directory structure: root module + 8 modules: `modules/s3`, `modules/dynamodb`, `modules/lambda`, `modules/iam`, `modules/ses`, `modules/api-gateway`, `modules/monitoring`, `modules/budget`
+- Remote state in S3 (`backend "s3"`: bucket `sh3r4rd-terraform-state`, key `recruiter-dashboard/terraform.tfstate`, S3-native locking via `use_lockfile`); single-developer project
 - AWS region: us-east-1 (required for SES email receiving)
 - DynamoDB: provisioned billing mode (15/15 RCU/WCU, under 25 free tier)
-- S3: AES-256 encryption, full public access block. The `incoming/` lifecycle expiry is normally 30 days, but production is temporarily set to 3650 (`s3_lifecycle_expiration_days`, a Recruiter Intelligence week 0 stopgap) until #132 restores 30. `archive/raw/` matches no lifecycle rule
+- S3: AES-256 default encryption with SSE-C blocked, full public access block. `archive/` and `evals/` are SSE-KMS with a customer-managed key (`alias/recruiter-dashboard-archive`, in `modules/s3`): every write there must name the full key ARN, and the bucket policy denies writes that don't. `archive/` moves to Intelligent-Tiering and never expires. The `incoming/` lifecycle expiry is normally 30 days, but production is temporarily set to 3650 (`s3_lifecycle_expiration_days`, a Recruiter Intelligence week 0 stopgap) until #132's cutover restores 30
 - Default tags applied via provider `default_tags` block
 
 ### Backend Lambda Functions
 
 - **email-parser** (`infra/recruiter-dashboard/lambda-src/email-parser/`) — Go 1.25, production-ready
-  - Entry point: `cmd/handler/main.go`
-  - 9 internal packages: `handler`, `ssm`, `sanitizer`, `extractor`, `models`, `parser`, `db`, `errors`, `tagger`
-  - Env vars: `RECRUITER_TABLE`, `EMAIL_BUCKET`, `S3_KEY_PREFIX`, `SSM_OPENAI_KEY_NAME`
+  - Entry points: `cmd/handler/main.go` (Lambda), `cmd/backfill/main.go` (local CLI, not deployed)
+  - 11 internal packages: `handler`, `archive`, `backfill`, `ssm`, `sanitizer`, `extractor`, `models`, `parser`, `db`, `errors`, `tagger`
+  - Env vars: `RECRUITER_TABLE`, `EMAIL_BUCKET`, `S3_KEY_PREFIX`, `SSM_OPENAI_KEY_NAME`, `ARCHIVE_KMS_KEY_ARN` (full ARN of the archive KMS key)
   - Test fixtures in `testdata/`
 - **api-handler** (`infra/recruiter-dashboard/lambda-src/api-handler/`) — Go 1.25, serves recruiter dashboard REST API
   - 3 source files: `main.go` (entry point), `handler.go` (routing + DynamoDB queries), `anonymizer.go` (PII stripping)
@@ -98,7 +107,7 @@ All three targets prompt before overwriting anything. For non-interactive use, s
 
 ### SES Email Flow
 
-SES receives email → stores raw email in S3 → triggers email-parser Lambda → parses email with `internal/parser` → extracts recruiter data via OpenAI (`internal/extractor`) → sanitizes fields (`internal/sanitizer`) → writes to DynamoDB (`internal/db`) → tags S3 object with parse results (`internal/tagger`)
+SES receives email → stores raw email in S3 (`incoming/`) → triggers email-parser Lambda → checks SES verdicts → copies the raw email to `archive/raw/` (`internal/archive`; skipped for a virus FAIL, and a failed copy fails the invocation so Lambda retries) → stops here if SPF, DKIM or spam FAILed → parses email with `internal/parser` → extracts recruiter data via OpenAI (`internal/extractor`) → sanitizes fields (`internal/sanitizer`) → writes to DynamoDB (`internal/db`) → writes `archive/clean/{id}.json` (`internal/archive`; only when the DynamoDB row is new, so a retry can't replace it, and a failure only logs) → tags the `incoming/` object with parse results (`internal/tagger`)
 
 ### DynamoDB Schema
 

@@ -90,9 +90,20 @@ variable "log_retention_days" {
 }
 
 variable "s3_lifecycle_expiration_days" {
-  description = "Number of days before raw emails are automatically deleted from S3."
+  description = "Number of days before raw emails under incoming/ are automatically deleted. Lower it only after archive/raw/ is confirmed to hold every incoming/ key (see #132)."
   type        = number
   default     = 30
+}
+
+variable "monthly_budget_usd" {
+  description = "Monthly AWS cost budget in USD. Alerts fire at 50/80/100% of ACTUAL spend (D-09). Lower it temporarily to test the alert."
+  type        = number
+  default     = 10
+
+  validation {
+    condition     = var.monthly_budget_usd > 0
+    error_message = "monthly_budget_usd must be greater than 0."
+  }
 }
 
 variable "hosted_zone_id" {

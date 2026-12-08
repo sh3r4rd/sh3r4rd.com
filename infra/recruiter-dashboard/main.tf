@@ -4,7 +4,7 @@ terraform {
   required_providers {
     aws = {
       source  = "hashicorp/aws"
-      version = ">= 5.31.0"
+      version = ">= 6.22.0" # rule.blocked_encryption_types on aws_s3_bucket_server_side_encryption_configuration
     }
     archive = {
       source  = "hashicorp/archive"
@@ -33,6 +33,10 @@ data "aws_caller_identity" "current" {}
 
 locals {
   s3_key_prefix = "incoming"
+
+  # Shared by module.budget and the import block below, so the imported budget
+  # and the configured one can't drift apart by name.
+  budget_name = "Monthly Budget"
 }
 
 # ---------------------------------------------------------------------------
@@ -45,6 +49,7 @@ module "s3" {
   lifecycle_expiration_days = var.s3_lifecycle_expiration_days
   aws_account_id            = data.aws_caller_identity.current.account_id
   aws_region                = var.aws_region
+  archive_kms_alias         = "alias/${var.project_name}-archive"
 }
 
 # ---------------------------------------------------------------------------
@@ -78,6 +83,7 @@ module "lambda_email_parser" {
     EMAIL_BUCKET        = module.s3.bucket_name
     S3_KEY_PREFIX       = local.s3_key_prefix
     SSM_OPENAI_KEY_NAME = var.ssm_openai_key_name
+    ARCHIVE_KMS_KEY_ARN = module.s3.archive_kms_key_arn
   }
 }
 
@@ -142,9 +148,10 @@ module "ses" {
 module "iam" {
   source = "./modules/iam"
 
-  project_name       = var.project_name
-  s3_bucket_arn      = module.s3.bucket_arn
-  dynamodb_table_arn = module.dynamodb.table_arn
+  project_name        = var.project_name
+  s3_bucket_arn       = module.s3.bucket_arn
+  archive_kms_key_arn = module.s3.archive_kms_key_arn
+  dynamodb_table_arn  = module.dynamodb.table_arn
   dynamodb_gsi_arns = [
     module.dynamodb.recruiter_index_arn,
     module.dynamodb.date_index_arn,
@@ -155,7 +162,7 @@ module "iam" {
 }
 
 # ---------------------------------------------------------------------------
-# Module: Monitoring — Budget alerts, CloudWatch alarms, SNS
+# Module: Monitoring — CloudWatch alarms, SNS alerts topic
 # ---------------------------------------------------------------------------
 module "monitoring" {
   source = "./modules/monitoring"
@@ -164,4 +171,23 @@ module "monitoring" {
   alert_email                = var.alert_email
   email_parser_function_name = module.lambda_email_parser.function_name
   api_handler_function_name  = module.lambda_api_handler.function_name
+}
+
+# ---------------------------------------------------------------------------
+# Module: Budget — AWS Budgets + Bedrock Cost Anomaly Detection (D-09)
+# ---------------------------------------------------------------------------
+module "budget" {
+  source = "./modules/budget"
+
+  budget_name        = local.budget_name
+  monthly_budget_usd = var.monthly_budget_usd
+  sns_topic_arn      = module.monitoring.sns_topic_arn
+  aws_account_id     = data.aws_caller_identity.current.account_id
+}
+
+# The "Monthly Budget" budget was created in the console. Adopt it instead of
+# creating a second budget. Safe to delete this block once it has been applied.
+import {
+  to = module.budget.aws_budgets_budget.monthly
+  id = "${data.aws_caller_identity.current.account_id}:${local.budget_name}"
 }

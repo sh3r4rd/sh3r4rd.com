@@ -9,13 +9,15 @@ Processes incoming recruiter emails received via SES. Parses raw email, extracts
 
 ## Pipeline Flow
 
-SES receives email -> stores raw email in S3 -> triggers this Lambda -> `internal/parser` parses raw email -> `internal/extractor` calls OpenAI to extract recruiter data -> `internal/sanitizer` cleans/validates fields -> `internal/db` writes to DynamoDB -> `internal/tagger` tags S3 object with parse results
+SES receives email -> stores raw email in S3 (`incoming/`) -> triggers this Lambda -> SES verdict check -> `internal/archive` copies the raw email to `archive/raw/` (skipped for virus; a failed copy fails the invocation) -> SPF/DKIM/spam FAIL stops here -> `internal/parser` parses raw email -> `internal/extractor` calls OpenAI to extract recruiter data -> `internal/sanitizer` cleans/validates fields -> `internal/db` writes to DynamoDB -> `internal/archive` writes `archive/clean/{id}.json` (only when the DynamoDB row is new, so a retry can't replace it; a failure only logs) -> `internal/tagger` tags S3 object with parse results
 
 ## Package Structure (`internal/`)
 
 | Package | Purpose |
 |---------|---------|
 | `handler` | Lambda handler orchestration |
+| `archive` | `archive/raw/` copies and `archive/clean/` records, SSE-KMS (`CleanRecord` format) |
+| `backfill` | `cmd/backfill` logic: regenerate `archive/clean/` from `archive/raw/`, `--reconcile` from `incoming/` |
 | `parser` | Raw email parsing (MIME) |
 | `extractor` | OpenAI-based data extraction |
 | `sanitizer` | Field cleaning and validation |
@@ -29,12 +31,15 @@ SES receives email -> stores raw email in S3 -> triggers this Lambda -> `interna
 
 `cmd/handler/main.go` — Initializes AWS clients on cold start, wires dependencies.
 
+`cmd/backfill/main.go` — Local CLI (never deployed; `make build-lambdas` builds only `cmd/handler`). Prints counts and failing keys, never email content.
+
 ## Environment Variables
 
 - `RECRUITER_TABLE` — DynamoDB table name
 - `EMAIL_BUCKET` — S3 bucket for incoming emails
 - `S3_KEY_PREFIX` — S3 key prefix for emails
 - `SSM_OPENAI_KEY_NAME` — Parameter Store path for OpenAI API key
+- `ARCHIVE_KMS_KEY_ARN` — Full ARN of the archive KMS key (required; `main.go` exits without it)
 
 ## Testing
 

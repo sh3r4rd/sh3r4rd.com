@@ -12,17 +12,18 @@ Each module in `infra/recruiter-dashboard/modules/<name>/`:
 - `variables.tf` — Input variables with `description`, `type`, and `validation`
 - `outputs.tf` — Output values with `description`
 
-## 7 Modules
+## 8 Modules
 
 | Module | Purpose |
 |--------|---------|
-| `s3` | Email storage bucket (AES-256, 30-day lifecycle) |
+| `s3` | Email storage bucket (AES-256 default, SSE-C blocked), archive KMS key, `incoming/` expiry, `archive/` Intelligent-Tiering |
 | `dynamodb` | Recruiter emails table + GSIs |
 | `lambda` | Lambda function deployment (arm64) |
 | `iam` | Roles, policies, log group ARN construction |
 | `ses` | Email receiving on `inbox.sh3r4rd.com` |
 | `api-gateway` | REST API at `dashboard-api.sh3r4rd.com` |
-| `monitoring` | CloudWatch alarms, budget alerts via SNS |
+| `monitoring` | CloudWatch alarms, SNS alerts topic (email subscription) |
+| `budget` | Monthly AWS Budget + Bedrock Cost Anomaly Detection, both via the alerts topic |
 
 ## DynamoDB Schema
 
