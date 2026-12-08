@@ -57,7 +57,9 @@ tf-fmt:
 tf-fmt-check:
 	@terraform -chdir=$(INFRA_DIR) fmt -recursive -check
 
-tf-plan:
+# Builds the Lambda binaries first: Terraform zips .build/<function>/, and an empty
+# folder fails the plan ("archive has not been created as it would be empty").
+tf-plan: build-lambdas
 	@terraform -chdir=$(INFRA_DIR) plan
 
 # terraform.tfvars <-> SSM sync (SSM is the durable source of truth; the file is git-ignored)
