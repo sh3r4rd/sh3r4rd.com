@@ -1,6 +1,5 @@
 """Tests for the data-quality report, on synthetic data only (D-06: no real email in git)."""
 
-import hashlib
 import json
 import random
 
@@ -82,9 +81,10 @@ def render(records, rows):
 
 
 def test_placeholder_key_matches_the_lambda():
-    # models.GenerateDedupKey("Unknown", "Unknown") lowercases, joins with "|", and
-    # hex-encodes the first 16 bytes of SHA-256.
-    assert dq.PLACEHOLDER_DEDUP_KEY == hashlib.sha256(b"unknown|unknown").digest()[:16].hex()
+    # The literal is what Go's models.GenerateDedupKey("Unknown", "Unknown") returns;
+    # TestGenerateDedupKey_UnknownPlaceholder pins the same value on the Go side, so a
+    # change to either implementation fails one of the two tests.
+    assert dq.PLACEHOLDER_DEDUP_KEY == "865a9e4873caf3a5eaf4a3a7a6cd0fba"
 
 
 def test_report_contains_no_email_content(dataset):
@@ -118,9 +118,27 @@ def test_inputs_and_coverage(dataset):
     assert "| Clean records | 5 |" in report
     assert "| DynamoDB extraction rows (all-time, excluding `STATS#`) | 6 |" in report
     assert "| Rows with a clean record (body still held) | 4 |" in report
-    assert "| Rows without one (body lost before the archive existed) | 2 |" in report
+    assert "| Rows without a clean record | 2 |" in report
+    assert "| Rows repeating another row's id (also counted under Duplicates) | 0 |" in report
     assert "| Clean records without a row | 1 |" in report  # msg-0005
     assert "`dynamodb` 5" in report
+
+
+def test_coverage_counts_rows_that_share_an_id(dataset):
+    # Two rows under one id (a re-delivered message whose Date didn't parse): covered
+    # and uncovered must still add up to the row count.
+    records, rows = dataset
+    report = render(records, rows + [row(1), row(7)])
+    assert "| DynamoDB extraction rows (all-time, excluding `STATS#`) | 8 |" in report
+    assert "| Rows with a clean record (body still held) | 5 |" in report
+    assert "| Rows without a clean record | 3 |" in report
+    assert "| Rows repeating another row's id (also counted under Duplicates) | 2 |" in report
+
+
+@pytest.mark.parametrize("payload", ["[1, 2]", "{}", '{"message_id": ""}'])
+def test_clean_record_rejects_non_records(payload):
+    with pytest.raises(ValueError, match="not a clean record"):
+        dq._clean_record(payload, "archive/clean/x.json")
 
 
 def test_bodies(dataset):

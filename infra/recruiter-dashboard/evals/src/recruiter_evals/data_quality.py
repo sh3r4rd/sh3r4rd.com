@@ -68,15 +68,17 @@ class Row:
 # ---------------------------------------------------------------------------
 
 
+def _clean_record(raw: str | bytes, name: str) -> dict:
+    """Parses one clean record, rejecting JSON that isn't one (both loaders use it)."""
+    rec = json.loads(raw)
+    if not isinstance(rec, dict) or not rec.get("message_id"):
+        raise ValueError(f"{name} is not a clean record (no message_id)")
+    return rec
+
+
 def load_clean_records_from_dir(path: Path) -> list[dict]:
     """Loads every {id}.json record in a directory (cmd/backfill --out-dir output)."""
-    records = []
-    for p in sorted(path.glob("*.json")):
-        rec = json.loads(p.read_text(encoding="utf-8"))
-        if not isinstance(rec, dict) or not rec.get("message_id"):
-            raise ValueError(f"{p.name} is not a clean record (no message_id)")
-        records.append(rec)
-    return records
+    return [_clean_record(p.read_text(encoding="utf-8"), p.name) for p in sorted(path.glob("*.json"))]
 
 
 def load_clean_records_from_s3(bucket: str, region: str, prefix: str = "archive/clean/") -> list[dict]:
@@ -89,7 +91,7 @@ def load_clean_records_from_s3(bucket: str, region: str, prefix: str = "archive/
         for obj in page.get("Contents", []):
             if obj["Key"].endswith(".json"):
                 body = s3.get_object(Bucket=bucket, Key=obj["Key"])["Body"].read()
-                records.append(json.loads(body))
+                records.append(_clean_record(body, obj["Key"]))
     return records
 
 
@@ -243,8 +245,15 @@ def build_report(
     out("|---|---|")
     out(f"| Clean records | {n_records} |")
     out(f"| DynamoDB extraction rows (all-time, excluding `STATS#`) | {n_rows} |")
-    out(f"| Rows with a clean record (body still held) | {len(row_ids & record_ids)} |")
-    out(f"| Rows without one (body lost before the archive existed) | {len(row_ids - record_ids)} |")
+    # Rows, not distinct ids: the table key is id + received_at, and the Lambda sets
+    # received_at to the current time when the Date header doesn't parse, so a re-delivered
+    # message can hold two rows under one id.
+    covered = sum(1 for r in rows if r.id in record_ids)
+    out(f"| Rows with a clean record (body still held) | {covered} |")
+    # Mostly bodies lost before the archive existed, but a live WriteClean failure is only
+    # logged and leaves archive/raw/ in place, so cmd/backfill can still recover those.
+    out(f"| Rows without a clean record | {n_rows - covered} |")
+    out(f"| Rows repeating another row's id (also counted under Duplicates) | {n_rows - len(row_ids)} |")
     out(f"| Clean records without a row | {len(record_ids - row_ids)} |")
     out("")
     out("Record versions: " + ", ".join(f"{k}: {v}" for k, v in sorted(schema.items())) + ".  ")

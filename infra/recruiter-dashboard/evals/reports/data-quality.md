@@ -12,7 +12,8 @@ produces the same file. Spec: #134, PLAN.md § Week 1.
 | Clean records | 25 |
 | DynamoDB extraction rows (all-time, excluding `STATS#`) | 92 |
 | Rows with a clean record (body still held) | 25 |
-| Rows without one (body lost before the archive existed) | 67 |
+| Rows without a clean record | 67 |
+| Rows repeating another row's id (also counted under Duplicates) | 0 |
 | Clean records without a row | 0 |
 
 Record versions: schema 1 / parser 1: 25.  
