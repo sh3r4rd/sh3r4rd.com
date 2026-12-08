@@ -1,3 +1,10 @@
+# [1.10.0](https://github.com/sh3r4rd/sh3r4rd.com/compare/v1.9.1...v1.10.0) (2026-12-08)
+
+
+### Features
+
+* **recruiter-intelligence:** RI week 1 — data you keep, spend you see ([#119](https://github.com/sh3r4rd/sh3r4rd.com/issues/119)) ([#158](https://github.com/sh3r4rd/sh3r4rd.com/issues/158)) ([bd0c4b4](https://github.com/sh3r4rd/sh3r4rd.com/commit/bd0c4b4d10939338c938d8f111f6994edf9d5d93)), closes [#132](https://github.com/sh3r4rd/sh3r4rd.com/issues/132) [#133](https://github.com/sh3r4rd/sh3r4rd.com/issues/133) [#98](https://github.com/sh3r4rd/sh3r4rd.com/issues/98) [#146](https://github.com/sh3r4rd/sh3r4rd.com/issues/146) [#98](https://github.com/sh3r4rd/sh3r4rd.com/issues/98) [#135](https://github.com/sh3r4rd/sh3r4rd.com/issues/135) [#147](https://github.com/sh3r4rd/sh3r4rd.com/issues/147) [#137](https://github.com/sh3r4rd/sh3r4rd.com/issues/137) [#148](https://github.com/sh3r4rd/sh3r4rd.com/issues/148) [#136](https://github.com/sh3r4rd/sh3r4rd.com/issues/136) [#149](https://github.com/sh3r4rd/sh3r4rd.com/issues/149) [#132](https://github.com/sh3r4rd/sh3r4rd.com/issues/132) [#150](https://github.com/sh3r4rd/sh3r4rd.com/issues/150) [#133](https://github.com/sh3r4rd/sh3r4rd.com/issues/133) [#151](https://github.com/sh3r4rd/sh3r4rd.com/issues/151) [#132](https://github.com/sh3r4rd/sh3r4rd.com/issues/132)
+
 ## [1.9.1](https://github.com/sh3r4rd/sh3r4rd.com/compare/v1.9.0...v1.9.1) (2026-09-24)
 
 
