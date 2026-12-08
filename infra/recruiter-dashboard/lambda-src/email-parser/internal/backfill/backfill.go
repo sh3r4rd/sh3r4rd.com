@@ -95,6 +95,11 @@ type Result struct {
 	SkippedExisting int // records that already existed (without Force)
 	Rejected        int // emails SES rejected (SPF, DKIM, spam or virus FAIL): never parsed
 
+	// TooLarge lists the archive/raw/ keys over the 10 MB parse limit, sorted. The Lambda
+	// can't parse them either, so no run will ever give them a clean record: they are
+	// reported apart from Failures so they don't fail every run.
+	TooLarge []string
+
 	Failures []Failure // sorted by key
 }
 
@@ -150,6 +155,7 @@ func (r *Runner) Run(ctx context.Context) (Result, error) {
 		r.backfillOne(ctx, id, sources[id], &res)
 	}
 
+	sort.Strings(res.TooLarge)
 	sort.Slice(res.Failures, func(i, j int) bool { return res.Failures[i].Key < res.Failures[j].Key })
 	return res, nil
 }
@@ -208,6 +214,10 @@ func (r *Runner) reconcile(ctx context.Context, rawIDs map[string]bool, sources 
 // backfillOne parses one raw email and writes its clean record.
 func (r *Runner) backfillOne(ctx context.Context, id, sourceKey string, res *Result) {
 	raw, err := r.getObject(ctx, sourceKey)
+	if errors.Is(err, errTooLarge) {
+		res.TooLarge = append(res.TooLarge, sourceKey)
+		return
+	}
 	if err != nil {
 		res.Failures = append(res.Failures, Failure{Key: sourceKey, Reason: describeErr(err)})
 		return

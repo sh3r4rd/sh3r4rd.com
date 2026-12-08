@@ -9,7 +9,8 @@
 //	go run ./cmd/backfill --bucket <bucket> --table <table> --out-dir <dir>
 //
 // It prints counts and failing keys only, never email content. The exit status is 1 if
-// any object failed and 2 for usage or listing errors.
+// any object failed and 2 for usage or listing errors. Emails over the 10 MB parse limit
+// are listed apart and don't count as failures: no run can parse them.
 package main
 
 import (
@@ -156,10 +157,16 @@ func printResult(w io.Writer, f flags, res backfill.Result) {
 		fmt.Fprintf(w, "reconcile: incoming=%d missing_from_raw=%d copied=%d skipped_virus=%d\n",
 			res.IncomingCount, res.MissingFromRaw, res.Copied, res.SkippedVirus)
 	}
-	fmt.Fprintf(w, "backfill: raw=%d written=%d (with_dynamodb_extraction=%d) skipped_existing=%d rejected=%d failed=%d\n",
-		res.RawCount, res.Written, res.WithExtraction, res.SkippedExisting, res.Rejected, len(res.Failures))
+	fmt.Fprintf(w, "backfill: raw=%d written=%d (with_dynamodb_extraction=%d) skipped_existing=%d rejected=%d too_large=%d failed=%d\n",
+		res.RawCount, res.Written, res.WithExtraction, res.SkippedExisting, res.Rejected, len(res.TooLarge), len(res.Failures))
 	if f.dryRun {
 		fmt.Fprintln(w, "dry run: nothing was written; copied/written are what a real run would do")
+	}
+	if len(res.TooLarge) > 0 {
+		fmt.Fprintln(w, "too-large keys (archived, over the 10 MB parse limit; not failures):")
+		for _, key := range res.TooLarge {
+			fmt.Fprintf(w, "  %s\n", key)
+		}
 	}
 	if len(res.Failures) > 0 {
 		fmt.Fprintln(w, "failed keys:")

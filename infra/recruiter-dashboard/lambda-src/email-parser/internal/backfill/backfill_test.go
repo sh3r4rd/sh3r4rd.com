@@ -437,9 +437,16 @@ func TestRun_ReconcileCopiesMailOverTheParseLimit(t *testing.T) {
 	if obj, ok := fs.objects["archive/raw/big"]; !ok || len(obj.body) != len(big) {
 		t.Fatal("archive/raw/big missing or truncated")
 	}
-	// It still can't be parsed, so the backfill phase reports it.
-	if len(res.Failures) != 1 || res.Failures[0].Key != "archive/raw/big" || res.Failures[0].Reason != errTooLarge.Error() {
-		t.Errorf("failures = %+v, want archive/raw/big too large", res.Failures)
+	// It still can't be parsed, so the backfill phase lists it as too large. That is not a
+	// failure: no run can parse it, so it would otherwise fail every run.
+	if len(res.TooLarge) != 1 || res.TooLarge[0] != "archive/raw/big" {
+		t.Errorf("too large = %v, want [archive/raw/big]", res.TooLarge)
+	}
+	if len(res.Failures) != 0 {
+		t.Errorf("failures = %+v, want none", res.Failures)
+	}
+	if _, ok := fs.objects["archive/clean/big.json"]; ok {
+		t.Error("archive/clean/big.json written for an email that can't be parsed")
 	}
 }
 
