@@ -35,8 +35,11 @@ func (v Verdict) String() string {
 	}
 }
 
-// authResultRe matches "spf=<result>" and "dkim=<result>" in an Authentication-Results value.
-var authResultRe = regexp.MustCompile(`(?i)\b(spf|dkim)=([a-z]+)`)
+// authResultRe matches a clause of an Authentication-Results value that starts with
+// "spf=<result>" or "dkim=<result>". It is applied to one ";"-separated clause at a time,
+// anchored at its start, so a property such as header.i=dkim=pass@example.com is never
+// read as a result (see authResultClauses).
+var authResultRe = regexp.MustCompile(`(?i)^(spf|dkim)\s*=\s*([a-z]+)\b`)
 
 // VerdictFromHeaders reads the verdicts SES writes into every message it stores when
 // scanning is enabled (scan_enabled = true in modules/ses):
@@ -67,7 +70,11 @@ func VerdictFromHeaders(raw []byte) (Verdict, error) {
 
 	if value, ok := firstSESAuthResults(msg.Header); ok {
 		dkimPass, dkimFail := false, false
-		for _, m := range authResultRe.FindAllStringSubmatch(value, -1) {
+		for _, clause := range authResultClauses(value) {
+			m := authResultRe.FindStringSubmatch(clause)
+			if m == nil {
+				continue
+			}
 			method, result := strings.ToLower(m[1]), strings.ToLower(m[2])
 			switch {
 			case method == "spf" && result == "fail":
@@ -98,6 +105,42 @@ var ErrUnreadableHeaders = errors.New("unreadable headers")
 func firstIsFail(h mail.Header, name string) bool {
 	values := h[textproto.CanonicalMIMEHeaderKey(name)]
 	return len(values) > 0 && strings.EqualFold(strings.TrimSpace(values[0]), "FAIL")
+}
+
+// authResultClauses splits an Authentication-Results value into its top-level
+// ";"-separated clauses (RFC 8601), trimmed. Comments in parentheses (nested ones
+// included) and quoted strings are dropped first, so a ";" or "spf=" inside them can't
+// start a clause. The first clause is the authserv-id.
+func authResultClauses(value string) []string {
+	var b strings.Builder
+	depth, quoted, escaped := 0, false, false
+	for _, r := range value {
+		switch {
+		case escaped:
+			escaped = false
+		case (quoted || depth > 0) && r == '\\':
+			escaped = true
+		case quoted:
+			if r == '"' {
+				quoted = false
+			}
+		case r == '(':
+			depth++
+		case depth > 0:
+			if r == ')' {
+				depth--
+			}
+		case r == '"':
+			quoted = true
+		default:
+			b.WriteRune(r)
+		}
+	}
+	clauses := strings.Split(b.String(), ";")
+	for i, c := range clauses {
+		clauses[i] = strings.TrimSpace(c)
+	}
+	return clauses
 }
 
 // firstSESAuthResults returns the first Authentication-Results value whose authserv-id

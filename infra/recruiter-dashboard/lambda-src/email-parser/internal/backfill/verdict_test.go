@@ -28,6 +28,14 @@ func TestVerdictFromHeaders(t *testing.T) {
 		{"dkim fail plus a passing signature", "Authentication-Results: amazonses.com; spf=pass; dkim=fail header.i=@a.example; dkim=pass header.i=@b.example\r\n", VerdictPass},
 		{"other server's results are ignored", "Authentication-Results: mx.google.com; spf=fail smtp.mailfrom=x; dkim=fail\r\nAuthentication-Results: amazonses.com; spf=pass; dkim=pass\r\n", VerdictPass},
 		{"case-insensitive authserv-id", "Authentication-Results: AmazonSES.com; spf=FAIL\r\n", VerdictRejected},
+		// Properties, comments and quoted strings are not results: only the method=result
+		// that starts a ";"-separated clause counts.
+		{"dkim=pass inside header.i doesn't rescue a dkim fail", "Authentication-Results: amazonses.com; spf=pass; dkim=fail header.i=dkim=pass@example.com\r\n", VerdictRejected},
+		{"spf=fail inside header.i doesn't reject", "Authentication-Results: amazonses.com; spf=pass; dkim=pass header.i=spf=fail@example.com\r\n", VerdictPass},
+		{"dkim=fail inside smtp.mailfrom doesn't reject", "Authentication-Results: amazonses.com; spf=pass smtp.mailfrom=dkim=fail@example.com; dkim=pass\r\n", VerdictPass},
+		{"results inside a comment are ignored", "Authentication-Results: amazonses.com; spf=pass (spfCheck: spf=fail; dkim=fail (nested)) smtp.mailfrom=example.com; dkim=pass\r\n", VerdictPass},
+		{"results inside a quoted string are ignored", "Authentication-Results: amazonses.com; spf=pass smtp.mailfrom=\"x; spf=fail\"@example.com; dkim=pass\r\n", VerdictPass},
+		{"spaces around =", "Authentication-Results: amazonses.com; spf = fail; dkim=pass\r\n", VerdictRejected},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
