@@ -1,3 +1,10 @@
+## [1.10.1](https://github.com/sh3r4rd/sh3r4rd.com/compare/v1.10.0...v1.10.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **email-parser:** replace retired gpt-5-nano with gpt-6-luna ([#160](https://github.com/sh3r4rd/sh3r4rd.com/issues/160)) ([#163](https://github.com/sh3r4rd/sh3r4rd.com/issues/163)) ([3cbccec](https://github.com/sh3r4rd/sh3r4rd.com/commit/3cbccec3049c67840d0c243c443e9edb3720e8fd))
+
 # [1.10.0](https://github.com/sh3r4rd/sh3r4rd.com/compare/v1.9.1...v1.10.0) (2026-12-08)
 
 
