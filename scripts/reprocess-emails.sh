@@ -17,10 +17,15 @@
 # Why the row is deleted first: internal/db writes with
 # attribute_not_exists(id) AND attribute_not_exists(received_at), so re-running an email
 # whose row exists only counts as a duplicate. For each message ID the script:
+#   0. (once, before any ID) reads EMAIL_BUCKET and S3_KEY_PREFIX from the Lambda's own
+#      configuration: the incoming email the Lambda will re-read is
+#      s3://$EMAIL_BUCKET/${S3_KEY_PREFIX%/}/<id>, the same key handler.go builds;
 #   1. queries the table by id (consistent read) and requires exactly one item;
 #   2. refuses the ID unless that item is the fallback: company == "Unknown",
 #      job_title == "Unknown" and confidence == 0. There is no override: a real
-#      extraction is never deleted;
+#      extraction is never deleted. It also requires the incoming email to still exist
+#      (head-object); without it the Lambda can't re-read the email, so the row is
+#      left alone;
 #   3. prints the plan (id, received_at). --dry-run stops here and changes nothing;
 #   4. asks once, before the first delete, to confirm every eligible ID (--force skips
 #      the prompt, like `make tf-vars-push TFVARS_ARGS=--force`);
@@ -36,27 +41,32 @@
 #
 # If step 6 or 7 fails, the row stays deleted (with #162, a failed extraction writes no
 # row). Re-invoke that one email with --received-at set to the received_at the script
-# printed for it; with --received-at the script requires that no row exists, skips the
-# delete and runs steps 6 to 8.
+# printed for it. With --received-at the script requires that no row exists, that the
+# incoming email exists and that it carries a parse-status tag, then skips the delete
+# and runs steps 6 to 8. The tag proves the Lambda once got past the SES verdict
+# checks: internal/tagger tags the incoming object only on paths after them, and
+# rejected or virus emails return before any tagging. Without the tag the ID is
+# refused, because the script would otherwise push it through with synthetic PASS
+# verdicts.
 #
 # An email whose extraction failed after #162 never got a row: the Lambda returned an
-# error and Lambda's async retries gave up. Find its ID in the email-parser logs
-# ("extraction failed for email <id>") and re-invoke it with --received-at set to the
-# time SES stored it:
-#   aws s3api head-object --bucket <bucket> --key incoming/<id> --query LastModified --output text
-# The value only matters for an email with no parseable Date header: the Lambda takes
-# received_at from the Date header first and uses mail.timestamp only as a fallback.
+# error and wrote nothing. Find it in the email-parser logs by the line
+#   ERROR: extraction failed for email <id> (received_at=<RFC3339>): every OpenAI attempt failed; no row written
+# and pass that logged received_at, unchanged, to --received-at. It is the sort key the
+# Lambda would have written, so it is also the key a still-pending Lambda retry of the
+# same email writes: the conditional DynamoDB write then makes the two runs dedupe
+# (the second counts as a duplicate) instead of creating two rows.
 #
 # No S3 cleanup is needed: the Lambda copies incoming/{id} to archive/raw/{id} again
 # (the same bytes) and, because its DynamoDB write is new, overwrites
-# archive/clean/{id}.json with WriteClean (not WriteCleanIfAbsent). The incoming/{id}
-# object must still exist; the Lambda reads the email from there.
+# archive/clean/{id}.json with WriteClean (not WriteCleanIfAbsent).
 #
 # Prints message IDs, received_at, counts, statuses and confidence only, never email
 # content or other field values (the same rule as cmd/backfill).
 #
 # Exit codes: 0 every ID succeeded (in --dry-run: every ID is eligible), 1 at least one
-# ID was refused or failed, 2 usage error or missing prerequisite (before any AWS call).
+# ID was refused or failed, 2 usage error, missing prerequisite or unusable Lambda
+# configuration (before any per-ID work; usage errors before any AWS call).
 #
 # Needs aws (CLI v2) and jq.
 
@@ -140,7 +150,7 @@ trap 'rm -rf "$WORK_DIR"' EXIT
 # --- counters and helpers ----------------------------------------------------
 
 CHECKED=0      # IDs whose row was looked up
-REFUSED=0      # rows that are not the fallback, so were left alone
+REFUSED=0      # rows that are not the fallback, or --received-at IDs never tagged; left alone
 DELETED=0      # fallback rows deleted
 REPROCESSED=0  # IDs whose re-run wrote a real extraction
 FAILED=0       # lookups, deletes, invokes or verifications that failed
@@ -167,6 +177,30 @@ query_rows() {
   jq '.Items' "$raw" >"$out"
 }
 
+# incoming_exists <id>: true if the email the Lambda will re-read still exists. The
+# output (object metadata) is discarded; an AWS error (e.g. 404 or 403) goes to stderr.
+incoming_exists() {
+  aws s3api head-object \
+    --region "$REGION" \
+    --bucket "$EMAIL_BUCKET" \
+    --key "$INCOMING_PREFIX/$1" \
+    --output json >/dev/null
+}
+
+# parse_status <id>: prints the incoming object's parse-status tag, or nothing if it has
+# none. Only that one tag is fetched (--query): the other tags hold company and sender.
+# Returns non-zero if the AWS call failed.
+parse_status() {
+  local value
+  value="$(aws s3api get-object-tagging \
+    --region "$REGION" \
+    --bucket "$EMAIL_BUCKET" \
+    --key "$INCOMING_PREFIX/$1" \
+    --query "TagSet[?Key=='parse-status'].Value | [0]" \
+    --output text)" || return 1
+  if [[ "$value" != "None" ]]; then printf '%s' "$value"; fi
+}
+
 # is_fallback <item-json-file> <index>: true if Items[index] is the all-"Unknown" fallback.
 is_fallback() {
   jq -e --argjson i "$2" '
@@ -177,11 +211,31 @@ is_fallback() {
   ' "$1" >/dev/null
 }
 
+# --- step 0: where the Lambda reads the email from (read-only) ----------------
+
+if ! config="$(aws lambda get-function-configuration \
+    --region "$REGION" \
+    --function-name "$FUNCTION_NAME" \
+    --query 'Environment.Variables.[EMAIL_BUCKET,S3_KEY_PREFIX]' \
+    --output json)"; then
+  echo "error: could not read the configuration of Lambda $FUNCTION_NAME (see the error above)" >&2
+  exit 2
+fi
+EMAIL_BUCKET="$(printf '%s' "$config" | jq -r '(.[0]? // "")')"
+S3_KEY_PREFIX="$(printf '%s' "$config" | jq -r '(.[1]? // "")')"
+if [[ -z "$EMAIL_BUCKET" || -z "$S3_KEY_PREFIX" ]]; then
+  echo "error: Lambda $FUNCTION_NAME has no EMAIL_BUCKET or S3_KEY_PREFIX environment variable" >&2
+  exit 2
+fi
+# Same as handler.go: strings.TrimSuffix(keyPrefix, "/") + "/" + messageID.
+INCOMING_PREFIX="${S3_KEY_PREFIX%/}"
+
 # --- phase 1: look up and check every ID (read-only) -------------------------
 
 mode="apply"
 if [[ $DRY_RUN -eq 1 ]]; then mode="dry run"; fi
 say "table=$TABLE function=$FUNCTION_NAME region=$REGION mode=$mode"
+say "incoming emails: s3://$EMAIL_BUCKET/$INCOMING_PREFIX/<id>"
 
 ELIGIBLE_IDS=()
 ELIGIBLE_RECEIVED_AT=()
@@ -202,7 +256,20 @@ for id in "${IDS[@]}"; do
       fail "$id: --received-at is only for an ID whose row is already deleted, but $count row(s) exist; run without --received-at"
       continue
     fi
-    say "  PLAN    no row; invoke the Lambda with received_at=$RECEIVED_AT"
+    if ! incoming_exists "$id"; then
+      fail "$id: $INCOMING_PREFIX/$id is missing or unreadable, so the Lambda can't re-read it; not invoked"
+      continue
+    fi
+    if ! status="$(parse_status "$id")"; then
+      fail "$id: could not read the tags of $INCOMING_PREFIX/$id; not invoked"
+      continue
+    fi
+    if [[ -z "$status" ]]; then
+      printf '  REFUSE  %s: %s has no parse-status tag, so the Lambda never processed it past the SES verdict checks; the script will not invoke it with synthetic PASS verdicts\n' "$id" "$INCOMING_PREFIX/$id" >&2
+      REFUSED=$((REFUSED + 1))
+      continue
+    fi
+    say "  PLAN    no row (parse-status=$status); invoke the Lambda with received_at=$RECEIVED_AT"
     ELIGIBLE_IDS+=("$id")
     ELIGIBLE_RECEIVED_AT+=("$RECEIVED_AT")
     INVOKE_ONLY=1
@@ -228,6 +295,11 @@ for id in "${IDS[@]}"; do
     confidence="$(jq -r '.[0].confidence.N // "missing"' "$items")"
     printf '  REFUSE  %s: not the all-"Unknown" fallback (confidence=%s); left alone\n' "$id" "$confidence" >&2
     REFUSED=$((REFUSED + 1))
+    continue
+  fi
+
+  if ! incoming_exists "$id"; then
+    fail "$id: $INCOMING_PREFIX/$id is missing or unreadable, so the Lambda can't re-read it; row left alone"
     continue
   fi
 
