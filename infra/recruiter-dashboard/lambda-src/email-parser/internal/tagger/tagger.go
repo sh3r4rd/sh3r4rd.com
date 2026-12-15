@@ -35,6 +35,10 @@ type TagResult struct {
 	Sender      string  // Recruiter email address
 	Confidence  float64 // Extraction confidence score
 	ErrorReason string  // Error description (only on failure)
+
+	// ReceivedAt is the received_at sort key a successful run would write, in RFC 3339.
+	// Set only when extraction failed and no row holds it (#162).
+	ReceivedAt string
 }
 
 // TagObject applies parse result tags to the specified S3 object.
@@ -52,6 +56,13 @@ func (t *Tagger) TagObject(ctx context.Context, bucket, key string, result TagRe
 		tags = append(tags, types.Tag{
 			Key:   aws.String("error-reason"),
 			Value: aws.String(truncate(result.ErrorReason)),
+		})
+	}
+
+	if result.ReceivedAt != "" {
+		tags = append(tags, types.Tag{
+			Key:   aws.String("received-at"),
+			Value: aws.String(truncate(result.ReceivedAt)),
 		})
 	}
 

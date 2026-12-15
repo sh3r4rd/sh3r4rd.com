@@ -39,7 +39,7 @@ make -C ../.. tf-vars-diff   # check drift vs SSM (exit 1 == drift)
 
 ### email-parser (`lambda-src/email-parser/`)
 
-SES email -> S3 `incoming/` -> this Lambda -> verdict check -> copy raw to `archive/raw/` (SSE-KMS; skipped for virus) -> stop here if SPF/DKIM/spam FAIL -> parse -> extract via OpenAI -> sanitize -> write to DynamoDB -> write `archive/clean/` (SSE-KMS; only for a new DynamoDB row) -> tag S3 object.
+SES email -> S3 `incoming/` -> this Lambda -> verdict check -> copy raw to `archive/raw/` (SSE-KMS; skipped for virus) -> stop here if SPF/DKIM/spam FAIL -> parse -> extract via OpenAI (all attempts failed: fail the invocation, write no row) -> sanitize -> write to DynamoDB -> write `archive/clean/` (SSE-KMS; only for a new DynamoDB row) -> tag S3 object.
 
 - Entry: `cmd/handler/main.go` (Lambda); `cmd/backfill/main.go` is a local CLI that regenerates `archive/clean/` from `archive/raw/` (`--reconcile`, `--force`, `--dry-run`, `--out-dir`), never deployed
 - 11 internal packages: `handler`, `archive`, `backfill`, `ssm`, `sanitizer`, `extractor`, `models`, `parser`, `db`, `errors`, `tagger`
@@ -60,7 +60,8 @@ scripts/reprocess-emails.sh --table "$(terraform -chdir=infra/recruiter-dashboar
 - Then invokes the Lambda synchronously with a synthetic SES event (`mail.timestamp` = the old `received_at`, all verdicts PASS) and checks the new row's `confidence`.
 - One confirmation prompt covers every eligible ID; `--force` skips it.
 - If the invoke fails the row stays deleted; rerun that ID with `--received-at <the printed received_at>`.
-- An email whose extraction failed (the invocation errored and the `email-parser-errors` alarm fired) has no row at all. Find the log line `ERROR: extraction failed for email <id> (received_at=<RFC3339>): every OpenAI attempt failed; no row written` and rerun the ID with `--received-at` set to that logged value, unchanged. It is the sort key the Lambda would have written, so a still-pending Lambda retry writes the same key and the conditional write dedupes the two runs instead of creating two rows.
+- An email whose extraction failed (the invocation errored and the `email-parser-errors` alarm fired) has no row at all. Find the log line `ERROR: extraction failed for email <id> (received_at=<RFC3339>): every OpenAI attempt failed; no row written`, or once the logs have expired read the `received-at` tag on `incoming/<id>` (`aws s3api get-object-tagging`; `error-reason` is `extraction_failed`), and rerun the ID with `--received-at` set to that value, unchanged. It is the sort key the Lambda would have written, so a still-pending Lambda retry writes the same key and the conditional write dedupes the two runs instead of creating two rows.
+- An email OpenAI can never process (too long for the model, or stopped by its content filter) fails the same way on every run, including a reprocess, and never gets a row. The raw email stays in `archive/raw/`.
 - No S3 cleanup: the re-run copies the same raw bytes to `archive/raw/` and overwrites `archive/clean/{id}.json` (the DynamoDB write is new).
 
 ### api-handler (`lambda-src/api-handler/`)
