@@ -1,3 +1,10 @@
+## [1.11.1](https://github.com/sh3r4rd/sh3r4rd.com/compare/v1.11.0...v1.11.1) (2026-12-15)
+
+
+### Bug Fixes
+
+* **email-parser:** fail the invocation when extraction falls back to Unknown ([#162](https://github.com/sh3r4rd/sh3r4rd.com/issues/162)) ([#164](https://github.com/sh3r4rd/sh3r4rd.com/issues/164)) ([9a67bff](https://github.com/sh3r4rd/sh3r4rd.com/commit/9a67bff8c0a63fe8980ff4d5da59f956a2369636)), closes [#166](https://github.com/sh3r4rd/sh3r4rd.com/issues/166)
+
 # [1.11.0](https://github.com/sh3r4rd/sh3r4rd.com/compare/v1.10.1...v1.11.0) (2026-12-15)
 
 
