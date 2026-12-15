@@ -54,8 +54,9 @@ scripts/reprocess-emails.sh --table "$(terraform -chdir=infra/recruiter-dashboar
   --function "$(terraform -chdir=infra/recruiter-dashboard output -raw email_parser_function_name)" --dry-run <message-id>...
 ```
 
-- Refuses any row that isn't the fallback (no override), and deletes with a condition re-asserting the fallback state.
-- Reads `EMAIL_BUCKET` and `S3_KEY_PREFIX` from the Lambda's configuration and leaves an ID alone if its incoming email is gone (the Lambda couldn't re-read it). With `--received-at` it also requires a `parse-status` tag on that object, proof the Lambda got past the SES verdict checks; without one the ID is refused rather than pushed through with synthetic PASS verdicts.
+- Refuses any row that isn't the fallback (every extracted field "Unknown", confidence 0; no override), and deletes with a condition re-asserting the same state.
+- Stops at the first email that fails after its row was deleted, leaves the remaining rows alone and prints their IDs.
+- Reads the Lambda's configuration: exits if `RECRUITER_TABLE` isn't `--table`, and leaves an ID alone if its incoming email (`EMAIL_BUCKET`, `S3_KEY_PREFIX`) is gone, because the Lambda couldn't re-read it. It also requires a `parse-status` tag on that object, proof the Lambda got past the SES verdict checks; without one the ID is refused, so `--received-at` never pushes a rejected email through with synthetic PASS verdicts and no row is deleted that `--received-at` couldn't recover.
 - Then invokes the Lambda synchronously with a synthetic SES event (`mail.timestamp` = the old `received_at`, all verdicts PASS) and checks the new row's `confidence`.
 - One confirmation prompt covers every eligible ID; `--force` skips it.
 - If the invoke fails the row stays deleted; rerun that ID with `--received-at <the printed received_at>`.
