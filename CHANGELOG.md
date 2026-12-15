@@ -1,3 +1,10 @@
+# [1.11.0](https://github.com/sh3r4rd/sh3r4rd.com/compare/v1.10.1...v1.11.0) (2026-12-15)
+
+
+### Features
+
+* **scripts:** add reprocess-emails.sh to repair Unknown extractions ([#161](https://github.com/sh3r4rd/sh3r4rd.com/issues/161)) ([#165](https://github.com/sh3r4rd/sh3r4rd.com/issues/165)) ([4e8eb3d](https://github.com/sh3r4rd/sh3r4rd.com/commit/4e8eb3d604711ca2a8ee5e3a72f9478b1c965220))
+
 ## [1.10.1](https://github.com/sh3r4rd/sh3r4rd.com/compare/v1.10.0...v1.10.1) (2026-12-15)
 
 
