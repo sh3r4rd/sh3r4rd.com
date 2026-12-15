@@ -203,9 +203,14 @@ func (h *Handler) processRecord(ctx context.Context, record events.SimpleEmailRe
 	// Failing the invocation instead makes Lambda retry it asynchronously and fires the
 	// email-parser-errors alarm. The raw email is already in archive/raw/, so if the
 	// retries also fail, scripts/reprocess-emails.sh runs it again once OpenAI works.
+	// The log line carries the received_at a successful run would write as the sort key:
+	// reprocessing with exactly that value means a late Lambda retry dedupes against the
+	// reprocessed row instead of writing a second one.
 	extraction, extracted := h.extractor.ExtractWithStatus(ctx, parsed.Body)
 	if !extracted {
-		log.Printf("ERROR: extraction failed for email %s: every OpenAI attempt failed; no row written", messageID)
+		receivedAt := receivedAtFor(parsed.Date, record.SES.Mail.Timestamp)
+		log.Printf("ERROR: extraction failed for email %s (received_at=%s): every OpenAI attempt failed; no row written",
+			messageID, receivedAt.Format(time.RFC3339))
 		h.tagFailure(ctx, bucket, s3Key, "extraction_failed")
 		summary.Failed++
 		return &perrors.ExtractionError{

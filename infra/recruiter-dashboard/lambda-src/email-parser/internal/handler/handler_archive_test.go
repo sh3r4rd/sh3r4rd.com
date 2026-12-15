@@ -1,10 +1,12 @@
 package handler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"io"
+	"log"
 	"os"
 	"strings"
 	"testing"
@@ -484,6 +486,10 @@ func TestHandleSESEvent_ExtractionFailureFailsInvocation(t *testing.T) {
 			hns := &archiveHarness{openAIErr: tt.openAIErr, finishReason: tt.finishReason}
 			h := newArchiveTestHandler(t, hns, archiveTestEmail)
 
+			var logs bytes.Buffer
+			log.SetOutput(&logs)
+			t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
 			summary, err := h.HandleSESEvent(context.Background(), newTestSESEvent(messageID))
 
 			if got := hns.count("openai"); got != tt.wantOpenAICalls {
@@ -524,6 +530,13 @@ func TestHandleSESEvent_ExtractionFailureFailsInvocation(t *testing.T) {
 			}
 			if hns.lastTags["parse-status"] != "failed" || hns.lastTags["error-reason"] != "extraction_failed" {
 				t.Errorf("tags = %v, want parse-status=failed error-reason=extraction_failed", hns.lastTags)
+			}
+			// The operator reprocesses with this exact value (scripts/reprocess-emails.sh
+			// --received-at), so it must be the sort key a successful run would write: the
+			// test email's Date header.
+			wantLog := "extraction failed for email " + messageID + " (received_at=2026-03-03T10:00:00Z)"
+			if !strings.Contains(logs.String(), wantLog) {
+				t.Errorf("log does not contain %q:\n%s", wantLog, logs.String())
 			}
 		})
 	}
