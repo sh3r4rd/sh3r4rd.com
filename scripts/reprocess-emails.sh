@@ -17,20 +17,22 @@
 # Why the row is deleted first: internal/db writes with
 # attribute_not_exists(id) AND attribute_not_exists(received_at), so re-running an email
 # whose row exists only counts as a duplicate. For each message ID the script:
-#   0. (once, before any ID) reads EMAIL_BUCKET and S3_KEY_PREFIX from the Lambda's own
-#      configuration: the incoming email the Lambda will re-read is
+#   0. (once, before any ID) reads the Lambda's own configuration. RECRUITER_TABLE must
+#      be --table, or the script would delete from one table while the Lambda writes to
+#      another. EMAIL_BUCKET and S3_KEY_PREFIX say which email the Lambda will re-read:
 #      s3://$EMAIL_BUCKET/${S3_KEY_PREFIX%/}/<id>, the same key handler.go builds;
 #   1. queries the table by id (consistent read) and requires exactly one item;
-#   2. refuses the ID unless that item is the fallback: company == "Unknown",
-#      job_title == "Unknown" and confidence == 0. There is no override: a real
-#      extraction is never deleted. It also requires the incoming email to still exist
-#      (head-object); without it the Lambda can't re-read the email, so the row is
-#      left alone;
+#   2. refuses the ID unless that item is the fallback: every extracted field (company,
+#      job_title, first_name, last_name, recruiter_email, phone) == "Unknown" and
+#      confidence == 0. There is no override: a real extraction is never deleted. It
+#      also requires the incoming email to still exist (head-object), because the Lambda
+#      re-reads it, and to carry a parse-status tag, because --received-at needs the tag
+#      to recover the email if the invoke fails. Otherwise the row is left alone;
 #   3. prints the plan (id, received_at). --dry-run stops here and changes nothing;
 #   4. asks once, before the first delete, to confirm every eligible ID (--force skips
 #      the prompt, like `make tf-vars-push TFVARS_ARGS=--force`);
-#   5. deletes the item by its full key, with a condition that it is still the fallback
-#      (company = "Unknown" AND confidence = 0), so a concurrent change is never deleted;
+#   5. deletes the item by its full key, with the same fallback check as the delete's
+#      condition, so a concurrent change is never deleted;
 #   6. invokes the Lambda synchronously with a synthetic SES event: one record,
 #      messageId = the id, mail.timestamp = the deleted row's received_at (an email with
 #      no parseable Date header keeps the same sort key), every verdict PASS (these
@@ -38,6 +40,10 @@
 #   7. requires no FunctionError and a Summary with success == 1;
 #   8. queries the row again and reports its confidence and whether company is still
 #      "Unknown".
+#
+# The run stops at the first email that fails after its row was deleted: the cause
+# (OpenAI down, model fix not deployed) probably affects the rest too, so their rows are
+# left alone. The script prints the IDs it didn't attempt, ready for the next run.
 #
 # If step 6 or 7 fails, the row stays deleted (with #162, a failed extraction writes no
 # row). Re-invoke that one email with --received-at set to the received_at the script
@@ -62,11 +68,12 @@
 # archive/clean/{id}.json with WriteClean (not WriteCleanIfAbsent).
 #
 # Prints message IDs, received_at, counts, statuses and confidence only, never email
-# content or other field values (the same rule as cmd/backfill).
+# content or other field values (the same rule as cmd/backfill). The fallback check reads
+# the name, email and phone fields into a temporary directory that is removed on exit.
 #
 # Exit codes: 0 every ID succeeded (in --dry-run: every ID is eligible), 1 at least one
-# ID was refused or failed, 2 usage error, missing prerequisite or unusable Lambda
-# configuration (before any per-ID work; usage errors before any AWS call).
+# ID was refused or failed, 2 usage error, missing prerequisite, or a Lambda
+# configuration that is unusable or names another table (before any per-ID work; usage errors before any AWS call).
 #
 # Needs aws (CLI v2) and jq.
 
@@ -158,8 +165,14 @@ FAILED=0       # lookups, deletes, invokes or verifications that failed
 say()  { printf '%s\n' "$*"; }
 fail() { printf '  FAIL    %s\n' "$*" >&2; FAILED=$((FAILED + 1)); }
 
+# The fields an extraction fills in, and the condition that they are all still the
+# fallback's values. is_fallback applies the same rule to a row already read.
+FIELD_NAMES='{"#co":"company","#jt":"job_title","#fn":"first_name","#ln":"last_name","#em":"recruiter_email","#ph":"phone","#cf":"confidence"}'
+FALLBACK_CONDITION='#co = :unknown AND #jt = :unknown AND #fn = :unknown AND #ln = :unknown AND #em = :unknown AND #ph = :unknown AND #cf = :zero'
+
 # query_rows <id> <output-file>: consistent-read Query by partition key, projecting only
-# the key and the fields the safety check needs (never names, emails, phones, subjects).
+# the key and the fields the safety check needs. They can include a name, email and phone:
+# never print them.
 # Writes the Items array to <output-file>. Returns non-zero if the AWS call failed.
 query_rows() {
   local id="$1" out="$2" raw="$WORK_DIR/query.json"
@@ -168,8 +181,8 @@ query_rows() {
       --table-name "$TABLE" \
       --consistent-read \
       --key-condition-expression '#id = :id' \
-      --projection-expression '#id, #ra, #co, #jt, #cf' \
-      --expression-attribute-names '{"#id":"id","#ra":"received_at","#co":"company","#jt":"job_title","#cf":"confidence"}' \
+      --projection-expression '#id, #ra, #co, #jt, #fn, #ln, #em, #ph, #cf' \
+      --expression-attribute-names "$(jq -cn --argjson f "$FIELD_NAMES" '{"#id":"id","#ra":"received_at"} + $f')" \
       --expression-attribute-values "$(jq -cn --arg id "$id" '{":id":{"S":$id}}')" \
       --output json >"$raw"; then
     return 1
@@ -205,8 +218,7 @@ parse_status() {
 is_fallback() {
   jq -e --argjson i "$2" '
     .[$i] as $it
-    | ($it.company.S // "") == "Unknown"
-      and ($it.job_title.S // "") == "Unknown"
+    | all($it.company, $it.job_title, $it.first_name, $it.last_name, $it.recruiter_email, $it.phone; .S == "Unknown")
       and (($it.confidence.N // "") | tonumber? // -1) == 0
   ' "$1" >/dev/null
 }
@@ -216,7 +228,7 @@ is_fallback() {
 if ! config="$(aws lambda get-function-configuration \
     --region "$REGION" \
     --function-name "$FUNCTION_NAME" \
-    --query 'Environment.Variables.[EMAIL_BUCKET,S3_KEY_PREFIX]' \
+    --query 'Environment.Variables.[EMAIL_BUCKET,S3_KEY_PREFIX,RECRUITER_TABLE]' \
     --output json)"; then
   echo "error: could not read the configuration of Lambda $FUNCTION_NAME (see the error above)" >&2
   exit 2
@@ -225,6 +237,11 @@ EMAIL_BUCKET="$(printf '%s' "$config" | jq -r '(.[0]? // "")')"
 S3_KEY_PREFIX="$(printf '%s' "$config" | jq -r '(.[1]? // "")')"
 if [[ -z "$EMAIL_BUCKET" || -z "$S3_KEY_PREFIX" ]]; then
   echo "error: Lambda $FUNCTION_NAME has no EMAIL_BUCKET or S3_KEY_PREFIX environment variable" >&2
+  exit 2
+fi
+LAMBDA_TABLE="$(printf '%s' "$config" | jq -r '(.[2]? // "")')"
+if [[ "$LAMBDA_TABLE" != "$TABLE" ]]; then
+  echo "error: --table is $TABLE, but Lambda $FUNCTION_NAME writes to ${LAMBDA_TABLE:-no table (RECRUITER_TABLE is not set)}" >&2
   exit 2
 fi
 # Same as handler.go: strings.TrimSuffix(keyPrefix, "/") + "/" + messageID.
@@ -302,6 +319,15 @@ for id in "${IDS[@]}"; do
     fail "$id: $INCOMING_PREFIX/$id is missing or unreadable, so the Lambda can't re-read it; row left alone"
     continue
   fi
+  if ! status="$(parse_status "$id")"; then
+    fail "$id: could not read the tags of $INCOMING_PREFIX/$id; row left alone"
+    continue
+  fi
+  if [[ -z "$status" ]]; then
+    printf '  REFUSE  %s: %s has no parse-status tag, so --received-at could not recover the email if the invoke failed; row left alone\n' "$id" "$INCOMING_PREFIX/$id" >&2
+    REFUSED=$((REFUSED + 1))
+    continue
+  fi
 
   say "  PLAN    delete row received_at=$received_at, then invoke the Lambda"
   ELIGIBLE_IDS+=("$id")
@@ -344,7 +370,11 @@ fi
 
 # --- phase 3: delete, invoke, verify -----------------------------------------
 
+# Once a row is deleted, or may be, a failure breaks out of the loop instead of going on to
+# the next row (see the header). NEXT is the index of the first ID not attempted.
+NEXT=0
 for i in "${!ELIGIBLE_IDS[@]}"; do
+  NEXT=$((i + 1))
   id="${ELIGIBLE_IDS[$i]}"
   received_at="${ELIGIBLE_RECEIVED_AT[$i]}"
   say "$id"
@@ -355,12 +385,22 @@ for i in "${!ELIGIBLE_IDS[@]}"; do
         --region "$REGION" \
         --table-name "$TABLE" \
         --key "$(jq -cn --arg id "$id" --arg ra "$received_at" '{"id":{"S":$id},"received_at":{"S":$ra}}')" \
-        --condition-expression '#co = :unknown AND #cf = :zero' \
-        --expression-attribute-names '{"#co":"company","#cf":"confidence"}' \
+        --condition-expression "$FALLBACK_CONDITION" \
+        --expression-attribute-names "$FIELD_NAMES" \
         --expression-attribute-values '{":unknown":{"S":"Unknown"},":zero":{"N":"0"}}' \
         --output json >/dev/null; then
-      fail "$id: delete failed (a ConditionalCheckFailedException means the row changed since the check); row left as is, Lambda not invoked"
-      continue
+      # The delete may still have gone through: if its response is lost, the CLI's retry
+      # fails the condition on the missing row. Look before saying what happened.
+      items="$WORK_DIR/deleted-$i.json"
+      if ! query_rows "$id" "$items"; then
+        fail "$id: delete failed, and so did the check whether the row (received_at=$received_at) is still there; Lambda not invoked. If the row is gone, re-invoke with: --received-at $received_at $id"
+        break
+      fi
+      if [[ "$(jq 'length' "$items")" -ne 0 ]]; then
+        fail "$id: delete failed (a ConditionalCheckFailedException means the row changed since the check); the row is still there, Lambda not invoked"
+        continue
+      fi
+      say "  NOTE    the delete reported an error, but the row is gone; going on as deleted"
     fi
     DELETED=$((DELETED + 1))
     say "  DELETED received_at=$received_at"
@@ -400,20 +440,20 @@ for i in "${!ELIGIBLE_IDS[@]}"; do
       --output json \
       "$response" >"$meta"; then
     fail "$id: Lambda invoke call failed; $retry_hint"
-    continue
+    break
   fi
 
   # 7. Check the result. The response body is not printed: on a FunctionError it holds
   # the Lambda's error message, which belongs in CloudWatch, not this output.
   if jq -e 'has("FunctionError")' "$meta" >/dev/null; then
     fail "$id: Lambda returned a function error (see CloudWatch logs); $retry_hint"
-    continue
+    break
   fi
   success="$(jq -r '.success // "missing"' "$response" 2>/dev/null || printf 'unparseable')"
   if [[ "$success" != "1" ]]; then
     summary="$(jq -c '{total, success, failed, duplicate, rejected}' "$response" 2>/dev/null || printf 'unparseable')"
     fail "$id: Lambda summary is not success=1: $summary; $retry_hint"
-    continue
+    break
   fi
   say "  INVOKED success=1"
 
@@ -421,22 +461,27 @@ for i in "${!ELIGIBLE_IDS[@]}"; do
   items="$WORK_DIR/verify-$i.json"
   if ! query_rows "$id" "$items"; then
     fail "$id: verification query failed; check the row by hand"
-    continue
+    break
   fi
   count="$(jq 'length' "$items")"
   if [[ "$count" -ne 1 ]]; then
     fail "$id: verification expected exactly 1 row, found $count"
-    continue
+    break
   fi
   confidence="$(jq -r '.[0].confidence.N // "missing"' "$items")"
   company_unknown="$(jq -r 'if (.[0].company.S // "") == "Unknown" then "yes" else "no" end' "$items")"
   say "  VERIFY  confidence=$confidence company_unknown=$company_unknown"
   if is_fallback "$items" 0; then
     fail "$id: the new row is the \"Unknown\" fallback again (is the model fix deployed?); rerun this script for the ID once it is"
-    continue
+    break
   fi
   REPROCESSED=$((REPROCESSED + 1))
 done
+
+if [[ $NEXT -lt ${#ELIGIBLE_IDS[@]} ]]; then
+  say "stopped: $((${#ELIGIBLE_IDS[@]} - NEXT)) ID(s) not attempted, rows left alone; after fixing the cause, rerun with:"
+  say "  ${ELIGIBLE_IDS[*]:$NEXT}"
+fi
 
 print_summary
 if [[ $REFUSED -eq 0 && $FAILED -eq 0 ]]; then exit 0; fi
