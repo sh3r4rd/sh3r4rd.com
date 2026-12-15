@@ -47,6 +47,7 @@ type archiveHarness struct {
 
 	duplicate    bool   // PutItem fails its condition, as when the row already exists
 	openAIErr    error  // returned by every OpenAI call when set
+	openAIHangs  bool   // every OpenAI call blocks until its context ends
 	finishReason string // finish_reason of every OpenAI response; empty means "stop"
 	ssmErr       error  // when set, the handler starts with no extractor and SSM fails
 
@@ -55,6 +56,7 @@ type archiveHarness struct {
 	lastCopy *s3.CopyObjectInput
 	cleanDoc []byte
 	lastTags map[string]string
+	tagCtx   error // the context's error when the object was last tagged
 }
 
 func (h *archiveHarness) count(prefix string) int {
@@ -91,6 +93,7 @@ func newArchiveTestHandler(t *testing.T, hns *archiveHarness, emailBody string) 
 	s3Tag := &mockS3TagClient{
 		putObjectTaggingFn: func(ctx context.Context, params *s3.PutObjectTaggingInput, optFns ...func(*s3.Options)) (*s3.PutObjectTaggingOutput, error) {
 			hns.calls = append(hns.calls, "tag "+aws.ToString(params.Key))
+			hns.tagCtx = ctx.Err()
 			hns.lastTags = map[string]string{}
 			for _, tag := range params.Tagging.TagSet {
 				hns.lastTags[aws.ToString(tag.Key)] = aws.ToString(tag.Value)
@@ -136,6 +139,10 @@ func newArchiveTestHandler(t *testing.T, hns *archiveHarness, emailBody string) 
 	openaiMock := &mockOpenAIClient{
 		newFn: func(ctx context.Context, body openai.ChatCompletionNewParams, opts ...option.RequestOption) (*openai.ChatCompletion, error) {
 			hns.calls = append(hns.calls, "openai")
+			if hns.openAIHangs {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
 			if hns.openAIErr != nil {
 				return nil, hns.openAIErr
 			}
@@ -506,6 +513,9 @@ func TestHandleSESEvent_ExtractionFailureFailsInvocation(t *testing.T) {
 				if summary.Success != 1 || summary.Failed != 0 {
 					t.Errorf("summary = %+v, want Success=1 Failed=0", summary)
 				}
+				if v, ok := hns.lastTags["received-at"]; ok {
+					t.Errorf("received-at = %q, want no such tag when the row holds the value", v)
+				}
 				if hns.count("dynamo") != 1 || hns.count("put archive/clean/"+messageID+".json") != 1 {
 					t.Errorf("a successful extraction must write the row and the clean record (calls %v)", hns.calls)
 				}
@@ -533,12 +543,51 @@ func TestHandleSESEvent_ExtractionFailureFailsInvocation(t *testing.T) {
 			}
 			// The operator reprocesses with this exact value (scripts/reprocess-emails.sh
 			// --received-at), so it must be the sort key a successful run would write: the
-			// test email's Date header.
+			// test email's Date header. The tag keeps it after the logs expire.
+			if got := hns.lastTags["received-at"]; got != "2026-03-03T10:00:00Z" {
+				t.Errorf("received-at tag = %q, want 2026-03-03T10:00:00Z", got)
+			}
 			wantLog := "extraction failed for email " + messageID + " (received_at=2026-03-03T10:00:00Z)"
 			if !strings.Contains(logs.String(), wantLog) {
 				t.Errorf("log does not contain %q:\n%s", wantLog, logs.String())
 			}
 		})
+	}
+}
+
+// TestHandleSESEvent_HungExtractionStillRecorded: when OpenAI hangs until the Lambda is
+// nearly out of time, extraction must stop early enough to log and tag the failure.
+func TestHandleSESEvent_HungExtractionStillRecorded(t *testing.T) {
+	const messageID = "extract-hang-msg"
+	hns := &archiveHarness{openAIHangs: true}
+	h := newArchiveTestHandler(t, hns, archiveTestEmail)
+
+	var logs bytes.Buffer
+	log.SetOutput(&logs)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+
+	ctx, cancel := context.WithTimeout(context.Background(), extractionReserve+100*time.Millisecond)
+	defer cancel()
+	_, err := h.HandleSESEvent(ctx, newTestSESEvent(messageID))
+
+	var extractionErr *perrors.ExtractionError
+	if !errors.As(err, &extractionErr) {
+		t.Errorf("err = %v (%T), want it to wrap *errors.ExtractionError", err, err)
+	}
+	if ctx.Err() != nil {
+		t.Error("the invocation's deadline passed before the failure was handled")
+	}
+	if hns.count("tag ") != 1 || hns.tagCtx != nil {
+		t.Errorf("tag calls = %d with context error %v, want 1 on a live context", hns.count("tag "), hns.tagCtx)
+	}
+	if hns.lastTags["parse-status"] != "failed" || hns.lastTags["received-at"] == "" {
+		t.Errorf("tags = %v, want parse-status=failed and a received-at", hns.lastTags)
+	}
+	if !strings.Contains(logs.String(), "extraction failed for email "+messageID) {
+		t.Errorf("the failure was not logged:\n%s", logs.String())
+	}
+	if hns.count("dynamo") != 0 {
+		t.Errorf("no row may be written (calls %v)", hns.calls)
 	}
 }
 

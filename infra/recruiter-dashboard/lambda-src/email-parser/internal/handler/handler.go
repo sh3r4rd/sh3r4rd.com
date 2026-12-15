@@ -27,6 +27,12 @@ import (
 
 const maxEmailBytes = 10 * 1024 * 1024 // 10 MB
 
+// extractionReserve is how long before the invocation's deadline extraction must stop.
+// If OpenAI hangs, three attempts can use about 26s of the Lambda's 30s; without the
+// reserve, Lambda could kill the run before the failure is logged and tagged, and
+// scripts/reprocess-emails.sh needs both the received_at and the tag.
+const extractionReserve = 3 * time.Second
+
 // S3Client defines the interface for S3 read operations.
 type S3Client interface {
 	GetObject(ctx context.Context, params *s3.GetObjectInput, optFns ...func(*s3.Options)) (*s3.GetObjectOutput, error)
@@ -203,15 +209,21 @@ func (h *Handler) processRecord(ctx context.Context, record events.SimpleEmailRe
 	// Failing the invocation instead makes Lambda retry it asynchronously and fires the
 	// email-parser-errors alarm. The raw email is already in archive/raw/, so if the
 	// retries also fail, scripts/reprocess-emails.sh runs it again once OpenAI works.
-	// The log line carries the received_at a successful run would write as the sort key:
-	// reprocessing with exactly that value means a late Lambda retry dedupes against the
-	// reprocessed row instead of writing a second one.
-	extraction, extracted := h.extractor.ExtractWithStatus(ctx, parsed.Body)
+	// The log line and the received-at tag (which outlives the logs) carry the received_at
+	// a successful run would write as the sort key: reprocessing with exactly that value
+	// means a late Lambda retry dedupes against the reprocessed row instead of writing a
+	// second one. Failures OpenAI repeats every time (an oversized body, a content filter)
+	// take this path too, so those emails never get a row.
+	extraction, extracted := h.extract(ctx, parsed.Body)
 	if !extracted {
-		receivedAt := receivedAtFor(parsed.Date, record.SES.Mail.Timestamp)
+		receivedAt := receivedAtFor(parsed.Date, record.SES.Mail.Timestamp).Format(time.RFC3339)
 		log.Printf("ERROR: extraction failed for email %s (received_at=%s): every OpenAI attempt failed; no row written",
-			messageID, receivedAt.Format(time.RFC3339))
-		h.tagFailure(ctx, bucket, s3Key, "extraction_failed")
+			messageID, receivedAt)
+		h.tagger.TagObject(ctx, bucket, s3Key, tagger.TagResult{
+			Status:      "failed",
+			ErrorReason: "extraction_failed",
+			ReceivedAt:  receivedAt,
+		})
 		summary.Failed++
 		return &perrors.ExtractionError{
 			Op:  "openai",
@@ -349,6 +361,17 @@ func (h *Handler) ensureExtractor(ctx context.Context, ssmKeyName string) error 
 	}
 	h.extractor = extractor.NewExtractor(extractor.NewOpenAIClient(apiKey))
 	return nil
+}
+
+// extract runs the extraction with a deadline extractionReserve before ctx's own, so the
+// caller can still log and tag a failure on ctx. Without a deadline on ctx it adds none.
+func (h *Handler) extract(ctx context.Context, body string) (models.ExtractionResult, bool) {
+	if deadline, ok := ctx.Deadline(); ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithDeadline(ctx, deadline.Add(-extractionReserve))
+		defer cancel()
+	}
+	return h.extractor.ExtractWithStatus(ctx, body)
 }
 
 // fetchEmail retrieves raw email bytes from S3.
