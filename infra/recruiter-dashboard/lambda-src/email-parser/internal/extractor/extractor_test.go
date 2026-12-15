@@ -190,6 +190,45 @@ func TestExtract_InvalidJSON(t *testing.T) {
 	}
 }
 
+// TestExtract_RequestParams pins what every extraction request sends: the model and the
+// strict JSON-schema response format. A retired model fails every call with 404
+// model_not_found (#160), so a model change should be deliberate and show up here.
+func TestExtract_RequestParams(t *testing.T) {
+	var got openai.ChatCompletionNewParams
+	mock := &mockOpenAIClient{
+		newFn: func(ctx context.Context, body openai.ChatCompletionNewParams, opts ...option.RequestOption) (*openai.ChatCompletion, error) {
+			got = body
+			return &openai.ChatCompletion{
+				Choices: []openai.ChatCompletionChoice{{
+					Message:      openai.ChatCompletionMessage{Content: `{"recruiter_first_name":"Jane","recruiter_last_name":"Doe","recruiter_email":"jane@example.com","company":"Acme","job_title":"Engineer","phone":"","confidence":0.8}`},
+					FinishReason: "stop",
+				}},
+			}, nil
+		},
+	}
+
+	if _, ok := NewExtractor(mock).ExtractWithStatus(context.Background(), "Test email"); !ok {
+		t.Fatal("ExtractWithStatus ok = false, want true")
+	}
+
+	if got.Model != "gpt-6-luna" {
+		t.Errorf("Model = %q, want %q", got.Model, "gpt-6-luna")
+	}
+	schema := got.ResponseFormat.OfJSONSchema
+	if schema == nil {
+		t.Fatal("ResponseFormat.OfJSONSchema is nil, want a JSON-schema response format")
+	}
+	if schema.JSONSchema.Name != "recruiter_extraction" {
+		t.Errorf("JSONSchema.Name = %q, want %q", schema.JSONSchema.Name, "recruiter_extraction")
+	}
+	if !schema.JSONSchema.Strict.Valid() || !schema.JSONSchema.Strict.Value {
+		t.Error("JSONSchema.Strict is not true, want strict structured outputs")
+	}
+	if len(got.Messages) != 2 {
+		t.Errorf("len(Messages) = %d, want 2 (system prompt + email body)", len(got.Messages))
+	}
+}
+
 func TestExtractWithStatus(t *testing.T) {
 	tests := []struct {
 		name   string

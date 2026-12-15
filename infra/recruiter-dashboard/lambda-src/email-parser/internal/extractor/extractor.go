@@ -15,7 +15,9 @@ import (
 )
 
 const (
-	modelName   = "gpt-5-nano"
+	// modelName is the OpenAI model used for extraction. OpenAI shut down the previous
+	// model, gpt-5-nano, on 2026-12-11; calls to it return 404 model_not_found (#160).
+	modelName   = "gpt-6-luna"
 	maxRetries  = 3
 	baseBackoff = 500 * time.Millisecond
 )
