@@ -16,6 +16,7 @@ import (
 
 	"github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/archive"
 	"github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/db"
+	perrors "github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/errors"
 	"github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/extractor"
 	"github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/models"
 	"github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/parser"
@@ -79,9 +80,9 @@ const (
 //
 // It returns an error, failing the invocation so Lambda retries it asynchronously, only
 // when the event is unusable, a raw email could not be copied to archive/raw/ (the one
-// artifact that can't be regenerated), or the OpenAI key couldn't be fetched for an email
-// that needs extraction. Every other per-record failure is counted in the Summary and
-// logged, as before.
+// artifact that can't be regenerated), the OpenAI key couldn't be fetched for an email
+// that needs extraction, or every OpenAI extraction attempt failed. Every other per-record
+// failure is counted in the Summary and logged, as before.
 func (h *Handler) HandleSESEvent(ctx context.Context, event events.SimpleEmailEvent) (Summary, error) {
 	summary := Summary{Total: len(event.Records)}
 
@@ -196,8 +197,22 @@ func (h *Handler) processRecord(ctx context.Context, record events.SimpleEmailRe
 	}
 
 	// Extract recruiter data via OpenAI. extracted is false when every attempt failed and
-	// extraction is the all-"Unknown" fallback.
+	// extraction is the all-"Unknown" fallback. That fallback is never written: a row of
+	// "Unknown" fields would look like a real result on the dashboard, and the conditional
+	// DynamoDB write would then treat every retry or reprocess as a duplicate (#162).
+	// Failing the invocation instead makes Lambda retry it asynchronously and fires the
+	// email-parser-errors alarm. The raw email is already in archive/raw/, so if the
+	// retries also fail, scripts/reprocess-emails.sh runs it again once OpenAI works.
 	extraction, extracted := h.extractor.ExtractWithStatus(ctx, parsed.Body)
+	if !extracted {
+		log.Printf("ERROR: extraction failed for email %s: every OpenAI attempt failed; no row written", messageID)
+		h.tagFailure(ctx, bucket, s3Key, "extraction_failed")
+		summary.Failed++
+		return &perrors.ExtractionError{
+			Op:  "openai",
+			Err: fmt.Errorf("every attempt failed for email %s", messageID),
+		}
+	}
 
 	// Apply sanitization to extracted fields
 	if extraction.Phone != "" && extraction.Phone != "Unknown" {
@@ -251,12 +266,10 @@ func (h *Handler) processRecord(ctx context.Context, record events.SimpleEmailRe
 	// 4. Write the clean record, only when this run created the DynamoDB row: on a
 	// duplicate the row keeps an earlier extraction, and a fresh one here would disagree
 	// with it. A failure only logs: the raw email is already in archive/raw/, and the
-	// backfill command (cmd/backfill) regenerates the record.
+	// backfill command (cmd/backfill) regenerates the record. Extraction always succeeded
+	// by this point (a failure returned above), so the record's source is always live.
 	if !result.Duplicate {
 		cleanRecord := archive.NewCleanRecord(messageID, parsed, &extraction, archive.ExtractionSourceLive)
-		if !extracted {
-			cleanRecord = archive.NewCleanRecord(messageID, parsed, nil, archive.ExtractionSourceNone)
-		}
 		if err := h.archiver.WriteClean(ctx, bucket, cleanRecord); err != nil {
 			log.Printf("WARNING: failed to write %s record for email %s: %v", archive.CleanPrefix, messageID, err)
 		}

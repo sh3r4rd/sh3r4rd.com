@@ -22,6 +22,7 @@ import (
 
 	"github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/archive"
 	"github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/db"
+	perrors "github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/errors"
 	"github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/extractor"
 	localssm "github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/ssm"
 	"github.com/sh3r4rd/sh3r4rd.com/infra/recruiter-dashboard/lambda-src/email-parser/internal/tagger"
@@ -42,9 +43,10 @@ type archiveHarness struct {
 	// copyErrFor limits copyErr to one destination key; empty means every copy fails.
 	copyErrFor string
 
-	duplicate bool  // PutItem fails its condition, as when the row already exists
-	openAIErr error // returned by every OpenAI call when set
-	ssmErr    error // when set, the handler starts with no extractor and SSM fails
+	duplicate    bool   // PutItem fails its condition, as when the row already exists
+	openAIErr    error  // returned by every OpenAI call when set
+	finishReason string // finish_reason of every OpenAI response; empty means "stop"
+	ssmErr       error  // when set, the handler starts with no extractor and SSM fails
 
 	receivedAts []string // received_at of every DynamoDB PutItem, in order
 
@@ -135,10 +137,14 @@ func newArchiveTestHandler(t *testing.T, hns *archiveHarness, emailBody string) 
 			if hns.openAIErr != nil {
 				return nil, hns.openAIErr
 			}
+			finishReason := hns.finishReason
+			if finishReason == "" {
+				finishReason = "stop"
+			}
 			return &openai.ChatCompletion{
 				Choices: []openai.ChatCompletionChoice{{
 					Message:      openai.ChatCompletionMessage{Content: archiveTestOpenAIResp},
-					FinishReason: "stop",
+					FinishReason: finishReason,
 				}},
 			}, nil
 		},
@@ -441,20 +447,85 @@ func TestReceivedAtFor(t *testing.T) {
 	})
 }
 
-func TestHandleSESEvent_OpenAIFailureRecordsNoExtraction(t *testing.T) {
-	hns := &archiveHarness{openAIErr: errors.New("OpenAI unavailable: simulated")}
-	h := newArchiveTestHandler(t, hns, archiveTestEmail)
+// TestHandleSESEvent_ExtractionFailureFailsInvocation covers #162: when OpenAI never
+// returns a usable extraction, the handler must fail the invocation (so Lambda retries and
+// the email-parser-errors alarm fires) and must not write the all-"Unknown" fallback to
+// DynamoDB or archive/clean/. The raw copy still runs first, so nothing is lost.
+func TestHandleSESEvent_ExtractionFailureFailsInvocation(t *testing.T) {
+	const messageID = "extract-fail-msg"
 
-	if _, err := h.HandleSESEvent(context.Background(), newTestSESEvent("openai-fail-msg")); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	tests := []struct {
+		name            string
+		openAIErr       error
+		finishReason    string
+		wantOpenAICalls int
+		wantErr         bool
+	}{
+		{
+			name:            "every attempt returns an error",
+			openAIErr:       errors.New("404 model_not_found: simulated"),
+			wantOpenAICalls: 3,
+			wantErr:         true,
+		},
+		{
+			name:            "non-retryable finish reason",
+			finishReason:    "content_filter",
+			wantOpenAICalls: 1,
+			wantErr:         true,
+		},
+		{
+			name:            "extraction succeeds",
+			wantOpenAICalls: 1,
+			wantErr:         false,
+		},
 	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			hns := &archiveHarness{openAIErr: tt.openAIErr, finishReason: tt.finishReason}
+			h := newArchiveTestHandler(t, hns, archiveTestEmail)
 
-	var rec archive.CleanRecord
-	if err := json.Unmarshal(hns.cleanDoc, &rec); err != nil {
-		t.Fatalf("clean record is not valid JSON: %v", err)
-	}
-	if rec.ExtractionSource != archive.ExtractionSourceNone || rec.Extraction != nil {
-		t.Errorf("extraction = %+v (%q), want none after OpenAI failed", rec.Extraction, rec.ExtractionSource)
+			summary, err := h.HandleSESEvent(context.Background(), newTestSESEvent(messageID))
+
+			if got := hns.count("openai"); got != tt.wantOpenAICalls {
+				t.Errorf("OpenAI calls = %d, want %d", got, tt.wantOpenAICalls)
+			}
+			if hns.count("copy archive/raw/"+messageID) != 1 {
+				t.Errorf("the raw copy must run whatever extraction does (calls %v)", hns.calls)
+			}
+
+			if !tt.wantErr {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				if summary.Success != 1 || summary.Failed != 0 {
+					t.Errorf("summary = %+v, want Success=1 Failed=0", summary)
+				}
+				if hns.count("dynamo") != 1 || hns.count("put archive/clean/"+messageID+".json") != 1 {
+					t.Errorf("a successful extraction must write the row and the clean record (calls %v)", hns.calls)
+				}
+				return
+			}
+
+			if err == nil {
+				t.Fatal("err = nil, want an error so Lambda retries the invocation")
+			}
+			var extractionErr *perrors.ExtractionError
+			if !errors.As(err, &extractionErr) {
+				t.Errorf("err = %v (%T), want it to wrap *errors.ExtractionError", err, err)
+			}
+			if summary.Failed != 1 || summary.Success != 0 {
+				t.Errorf("summary = %+v, want Failed=1 Success=0", summary)
+			}
+			if hns.count("dynamo") != 0 {
+				t.Errorf("the Unknown fallback must not be written to DynamoDB (calls %v)", hns.calls)
+			}
+			if hns.count("put ") != 0 {
+				t.Errorf("no archive/clean/ record may be written for a failed extraction (calls %v)", hns.calls)
+			}
+			if hns.lastTags["parse-status"] != "failed" || hns.lastTags["error-reason"] != "extraction_failed" {
+				t.Errorf("tags = %v, want parse-status=failed error-reason=extraction_failed", hns.lastTags)
+			}
+		})
 	}
 }
 
