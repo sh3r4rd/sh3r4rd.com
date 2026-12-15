@@ -3,6 +3,9 @@ package extractor
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 
 	"github.com/openai/openai-go/v3"
@@ -226,6 +229,33 @@ func TestExtract_RequestParams(t *testing.T) {
 	}
 	if len(got.Messages) != 2 {
 		t.Errorf("len(Messages) = %d, want 2 (system prompt + email body)", len(got.Messages))
+	}
+}
+
+// TestNewOpenAIClient_BoundsEachAttempt checks the real client against a local server: one
+// call sends one request even on a retryable status, and carries the request timeout. Both
+// are needed to keep Extract's attempts inside the Lambda timeout.
+func TestNewOpenAIClient_BoundsEachAttempt(t *testing.T) {
+	var requests atomic.Int32
+	var timeoutHeader atomic.Value
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		timeoutHeader.Store(r.Header.Get("X-Stainless-Timeout"))
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	t.Setenv("OPENAI_BASE_URL", server.URL)
+
+	_, err := NewOpenAIClient("test-key").New(context.Background(), openai.ChatCompletionNewParams{Model: modelName})
+	if err == nil {
+		t.Fatal("err = nil, want the server's 500")
+	}
+	if got := requests.Load(); got != 1 {
+		t.Errorf("requests = %d, want 1 (SDK retries must be off)", got)
+	}
+	want := fmt.Sprintf("%d", int(requestTimeout.Seconds()))
+	if got := timeoutHeader.Load(); got != want {
+		t.Errorf("X-Stainless-Timeout = %v, want %q", got, want)
 	}
 }
 

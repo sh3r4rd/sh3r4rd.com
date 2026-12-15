@@ -20,6 +20,11 @@ const (
 	modelName   = "gpt-6-luna"
 	maxRetries  = 3
 	baseBackoff = 500 * time.Millisecond
+
+	// requestTimeout caps one attempt. Every attempt timing out plus the longest backoff
+	// takes about 26s (3 x 8s + 2.25s), inside the Lambda's 30s timeout. gpt-6-luna
+	// answered a short email in 1.1-2.5s when this was set (#160).
+	requestTimeout = 8 * time.Second
 )
 
 var systemPrompt = `You are a data extraction assistant. Extract the following fields from the recruiter email body text provided. If a field cannot be determined, use "Unknown". Set confidence between 0.0 and 1.0 based on how certain you are about the extraction accuracy.
@@ -64,9 +69,15 @@ func NewExtractor(client OpenAIClient) *Extractor {
 	return &Extractor{client: client}
 }
 
-// NewOpenAIClient creates an OpenAI client configured with the given API key.
+// NewOpenAIClient creates an OpenAI client configured with the given API key. Each request
+// is capped at requestTimeout, and the SDK's own retries (2 by default) are off: Extract
+// already retries, and hidden retries would multiply the time one attempt can take.
 func NewOpenAIClient(apiKey string) OpenAIClient {
-	client := openai.NewClient(option.WithAPIKey(apiKey))
+	client := openai.NewClient(
+		option.WithAPIKey(apiKey),
+		option.WithRequestTimeout(requestTimeout),
+		option.WithMaxRetries(0),
+	)
 	return &client.Chat.Completions
 }
 
