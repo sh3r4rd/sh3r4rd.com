@@ -126,6 +126,55 @@ func TestTagObject_ValueTruncation(t *testing.T) {
 	}
 }
 
+// TestTagObject_DisallowedCharacters: S3 rejects the whole tag set if one value has a
+// character outside letters, numbers, spaces and + - = . _ : / @.
+func TestTagObject_DisallowedCharacters(t *testing.T) {
+	tests := []struct {
+		name    string
+		company string
+		want    string
+	}{
+		{"comma", "Acme, Inc.", "Acme Inc."},
+		{"ampersand and parentheses", "Smith & Co (hiring for Acme)", "Smith Co hiring for Acme"},
+		{"line break and tab", "Acme\r\n\tCorp", "Acme Corp"},
+		{"emoji", "Acme 🚀", "Acme"},
+		{"only disallowed", "&&", ""},
+		{"accented letters kept", "Société Générale", "Société Générale"},
+		{"allowed punctuation kept", "a+b-c=d.e_f:g/h@i", "a+b-c=d.e_f:g/h@i"},
+		{"invalid UTF-8", "Acme\xff", "Acme"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			mock := &mockS3Client{
+				putObjectTaggingFn: func(ctx context.Context, params *s3.PutObjectTaggingInput, optFns ...func(*s3.Options)) (*s3.PutObjectTaggingOutput, error) {
+					return &s3.PutObjectTaggingOutput{}, nil
+				},
+			}
+			NewTagger(mock).TagObject(context.Background(), "test-bucket", "incoming/msg-005", TagResult{
+				Status:      "failed",
+				Company:     tt.company,
+				ErrorReason: `Parse failed: unexpected "EOF"`,
+				ReceivedAt:  "2026-03-03T10:00:00+05:30",
+			})
+
+			got := map[string]string{}
+			for _, tag := range mock.lastInput.Tagging.TagSet {
+				got[*tag.Key] = *tag.Value
+			}
+			if got["company"] != tt.want {
+				t.Errorf("company = %q, want %q", got["company"], tt.want)
+			}
+			if got["error-reason"] != "Parse failed: unexpected EOF" {
+				t.Errorf("error-reason = %q", got["error-reason"])
+			}
+			// scripts/reprocess-emails.sh needs this value unchanged.
+			if got["received-at"] != "2026-03-03T10:00:00+05:30" {
+				t.Errorf("received-at = %q, want it unchanged", got["received-at"])
+			}
+		})
+	}
+}
+
 func TestTagObject_FailureDoesNotPanic(t *testing.T) {
 	mock := &mockS3Client{
 		putObjectTaggingFn: func(ctx context.Context, params *s3.PutObjectTaggingInput, optFns ...func(*s3.Options)) (*s3.PutObjectTaggingOutput, error) {

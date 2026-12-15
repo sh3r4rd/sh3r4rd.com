@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
@@ -45,24 +47,24 @@ type TagResult struct {
 // Tagging failures are logged but do not return an error.
 func (t *Tagger) TagObject(ctx context.Context, bucket, key string, result TagResult) {
 	tags := []types.Tag{
-		{Key: aws.String("parse-status"), Value: aws.String(truncate(result.Status))},
-		{Key: aws.String("company"), Value: aws.String(truncate(result.Company))},
-		{Key: aws.String("sender"), Value: aws.String(truncate(result.Sender))},
-		{Key: aws.String("confidence"), Value: aws.String(truncate(fmt.Sprintf("%.2f", result.Confidence)))},
-		{Key: aws.String("parsed-at"), Value: aws.String(truncate(time.Now().UTC().Format(time.RFC3339)))},
+		{Key: aws.String("parse-status"), Value: aws.String(tagValue(result.Status))},
+		{Key: aws.String("company"), Value: aws.String(tagValue(result.Company))},
+		{Key: aws.String("sender"), Value: aws.String(tagValue(result.Sender))},
+		{Key: aws.String("confidence"), Value: aws.String(tagValue(fmt.Sprintf("%.2f", result.Confidence)))},
+		{Key: aws.String("parsed-at"), Value: aws.String(tagValue(time.Now().UTC().Format(time.RFC3339)))},
 	}
 
 	if result.ErrorReason != "" {
 		tags = append(tags, types.Tag{
 			Key:   aws.String("error-reason"),
-			Value: aws.String(truncate(result.ErrorReason)),
+			Value: aws.String(tagValue(result.ErrorReason)),
 		})
 	}
 
 	if result.ReceivedAt != "" {
 		tags = append(tags, types.Tag{
 			Key:   aws.String("received-at"),
-			Value: aws.String(truncate(result.ReceivedAt)),
+			Value: aws.String(tagValue(result.ReceivedAt)),
 		})
 	}
 
@@ -76,6 +78,19 @@ func (t *Tagger) TagObject(ctx context.Context, bucket, key string, result TagRe
 	if err != nil {
 		log.Printf("WARNING: failed to tag S3 object s3://%s/%s: %v", bucket, key, err)
 	}
+}
+
+// tagValue makes s safe to use as an S3 tag value. S3 rejects the whole tag set if one
+// value has a character it doesn't allow, such as the comma in "Acme, Inc." (InvalidTag),
+// so each run of disallowed characters and whitespace becomes one space.
+func tagValue(s string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsLetter(r) || unicode.IsNumber(r) || strings.ContainsRune("+-=._:/@", r) {
+			return r
+		}
+		return ' '
+	}, s)
+	return truncate(strings.Join(strings.Fields(cleaned), " "))
 }
 
 // truncate limits a string to the S3 tag value maximum length (256 characters).
