@@ -16,7 +16,7 @@ resource "aws_sns_topic_subscription" "email" {
 # ---------------------------------------------------------------------------
 resource "aws_cloudwatch_metric_alarm" "email_parser_errors" {
   alarm_name          = "${var.project_name}-email-parser-errors"
-  alarm_description   = "Triggers on any email parser Lambda error in 1 hour. A failed copy to archive/raw/ fails the invocation, and its async retries stop after two, so one error can mean an email that isn't archived yet: run the backfill with --reconcile. An OpenAI extraction failure also fails the invocation and writes no row: once OpenAI works, rerun the email with scripts/reprocess-emails.sh --received-at"
+  alarm_description   = "Triggers on any email parser Lambda error in 1 hour. A failed copy to archive/raw/ fails the invocation, and its async retries stop after two, so one error can mean an email that isn't archived yet: run the backfill with --reconcile. An OpenAI extraction failure also fails the invocation and writes no row: once OpenAI works, rerun the email with scripts/reprocess-emails.sh --received-at <incoming/ object LastModified>"
   comparison_operator = "GreaterThanThreshold"
   evaluation_periods  = 1
   metric_name         = "Errors"
