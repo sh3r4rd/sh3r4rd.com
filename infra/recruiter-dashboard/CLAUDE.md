@@ -39,7 +39,7 @@ make -C ../.. tf-vars-diff   # check drift vs SSM (exit 1 == drift)
 
 ### email-parser (`lambda-src/email-parser/`)
 
-SES email -> S3 `incoming/` -> this Lambda -> verdict check -> copy raw to `archive/raw/` (SSE-KMS; skipped for virus) -> stop here if SPF/DKIM/spam FAIL -> parse -> extract via OpenAI -> sanitize -> write to DynamoDB -> write `archive/clean/` (SSE-KMS; only for a new DynamoDB row) -> tag S3 object.
+SES email -> S3 `incoming/` -> this Lambda -> verdict check -> copy raw to `archive/raw/` (SSE-KMS; skipped for virus) -> stop here if SPF/DKIM/spam FAIL -> parse -> extract via OpenAI (all attempts failed: fail the invocation, write no row) -> sanitize -> write to DynamoDB -> write `archive/clean/` (SSE-KMS; only for a new DynamoDB row) -> tag S3 object.
 
 - Entry: `cmd/handler/main.go` (Lambda); `cmd/backfill/main.go` is a local CLI that regenerates `archive/clean/` from `archive/raw/` (`--reconcile`, `--force`, `--dry-run`, `--out-dir`), never deployed
 - 11 internal packages: `handler`, `archive`, `backfill`, `ssm`, `sanitizer`, `extractor`, `models`, `parser`, `db`, `errors`, `tagger`
