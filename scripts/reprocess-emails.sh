@@ -39,6 +39,14 @@
 # printed for it; with --received-at the script requires that no row exists, skips the
 # delete and runs steps 6 to 8.
 #
+# An email whose extraction failed after #162 never got a row: the Lambda returned an
+# error and Lambda's async retries gave up. Find its ID in the email-parser logs
+# ("extraction failed for email <id>") and re-invoke it with --received-at set to the
+# time SES stored it:
+#   aws s3api head-object --bucket <bucket> --key incoming/<id> --query LastModified --output text
+# The value only matters for an email with no parseable Date header: the Lambda takes
+# received_at from the Date header first and uses mail.timestamp only as a fallback.
+#
 # No S3 cleanup is needed: the Lambda copies incoming/{id} to archive/raw/{id} again
 # (the same bytes) and, because its DynamoDB write is new, overwrites
 # archive/clean/{id}.json with WriteClean (not WriteCleanIfAbsent). The incoming/{id}

@@ -58,6 +58,7 @@ scripts/reprocess-emails.sh --table "$(terraform -chdir=infra/recruiter-dashboar
 - Then invokes the Lambda synchronously with a synthetic SES event (`mail.timestamp` = the old `received_at`, all verdicts PASS) and checks the new row's `confidence`.
 - One confirmation prompt covers every eligible ID; `--force` skips it.
 - If the invoke fails the row stays deleted; rerun that ID with `--received-at <the printed received_at>`.
+- An email whose extraction failed (the invocation errored and the `email-parser-errors` alarm fired) has no row at all. Take its ID from the log line `extraction failed for email <id>` and rerun it with `--received-at` set to `incoming/<id>`'s `LastModified` (`aws s3api head-object --bucket <bucket> --key incoming/<id> --query LastModified --output text`). The Lambda prefers the email's Date header, so the value only matters when that header is missing.
 - No S3 cleanup: the re-run copies the same raw bytes to `archive/raw/` and overwrites `archive/clean/{id}.json` (the DynamoDB write is new). `incoming/{id}` must still exist.
 
 ### api-handler (`lambda-src/api-handler/`)
