@@ -55,11 +55,12 @@ scripts/reprocess-emails.sh --table "$(terraform -chdir=infra/recruiter-dashboar
 ```
 
 - Refuses any row that isn't the fallback (no override), and deletes with a condition re-asserting the fallback state.
+- Reads `EMAIL_BUCKET` and `S3_KEY_PREFIX` from the Lambda's configuration and leaves an ID alone if its incoming email is gone (the Lambda couldn't re-read it). With `--received-at` it also requires a `parse-status` tag on that object, proof the Lambda got past the SES verdict checks; without one the ID is refused rather than pushed through with synthetic PASS verdicts.
 - Then invokes the Lambda synchronously with a synthetic SES event (`mail.timestamp` = the old `received_at`, all verdicts PASS) and checks the new row's `confidence`.
 - One confirmation prompt covers every eligible ID; `--force` skips it.
 - If the invoke fails the row stays deleted; rerun that ID with `--received-at <the printed received_at>`.
-- An email whose extraction failed (the invocation errored and the `email-parser-errors` alarm fired) has no row at all. Take its ID from the log line `extraction failed for email <id>` and rerun it with `--received-at` set to `incoming/<id>`'s `LastModified` (`aws s3api head-object --bucket <bucket> --key incoming/<id> --query LastModified --output text`). The Lambda prefers the email's Date header, so the value only matters when that header is missing.
-- No S3 cleanup: the re-run copies the same raw bytes to `archive/raw/` and overwrites `archive/clean/{id}.json` (the DynamoDB write is new). `incoming/{id}` must still exist.
+- An email whose extraction failed (the invocation errored and the `email-parser-errors` alarm fired) has no row at all. Find the log line `ERROR: extraction failed for email <id> (received_at=<RFC3339>): every OpenAI attempt failed; no row written` and rerun the ID with `--received-at` set to that logged value, unchanged. It is the sort key the Lambda would have written, so a still-pending Lambda retry writes the same key and the conditional write dedupes the two runs instead of creating two rows.
+- No S3 cleanup: the re-run copies the same raw bytes to `archive/raw/` and overwrites `archive/clean/{id}.json` (the DynamoDB write is new).
 
 ### api-handler (`lambda-src/api-handler/`)
 
