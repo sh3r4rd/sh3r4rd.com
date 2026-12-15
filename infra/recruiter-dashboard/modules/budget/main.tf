@@ -141,6 +141,7 @@ resource "aws_ce_cost_category" "bedrock" {
   rule_version = "CostCategoryExpression.v1"
 
   rule {
+    type  = "REGULAR" # the API default, written out so plans show no change
     value = var.bedrock_cost_category_value
 
     rule {
@@ -160,11 +161,19 @@ resource "aws_ce_anomaly_monitor" "bedrock" {
   name         = var.anomaly_monitor_name
   monitor_type = "CUSTOM"
 
+  # AWS returns every field, with null for the unused ones, and Terraform compares the
+  # JSON as text. Without these nulls, every plan replaces the monitor (#168).
   monitor_specification = jsonencode({
+    And = null
     CostCategories = {
-      Key    = aws_ce_cost_category.bedrock.name
-      Values = [var.bedrock_cost_category_value]
+      Key          = aws_ce_cost_category.bedrock.name
+      MatchOptions = null
+      Values       = [var.bedrock_cost_category_value]
     }
+    Dimensions = null
+    Not        = null
+    Or         = null
+    Tags       = null
   })
 }
 
