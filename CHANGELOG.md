@@ -1,3 +1,10 @@
+## [1.11.3](https://github.com/sh3r4rd/sh3r4rd.com/compare/v1.11.2...v1.11.3) (2026-12-15)
+
+
+### Bug Fixes
+
+* **email-parser:** replace characters S3 rejects in parse tags ([#167](https://github.com/sh3r4rd/sh3r4rd.com/issues/167)) ([#169](https://github.com/sh3r4rd/sh3r4rd.com/issues/169)) ([4390aae](https://github.com/sh3r4rd/sh3r4rd.com/commit/4390aaeb0276b68c50a04f5cbb104ccaccc7a879))
+
 ## [1.11.2](https://github.com/sh3r4rd/sh3r4rd.com/compare/v1.11.1...v1.11.2) (2026-12-15)
 
 
