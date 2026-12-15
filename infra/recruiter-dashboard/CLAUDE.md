@@ -45,6 +45,21 @@ SES email -> S3 `incoming/` -> this Lambda -> verdict check -> copy raw to `arch
 - 11 internal packages: `handler`, `archive`, `backfill`, `ssm`, `sanitizer`, `extractor`, `models`, `parser`, `db`, `errors`, `tagger`
 - Env vars: `RECRUITER_TABLE`, `EMAIL_BUCKET`, `S3_KEY_PREFIX`, `SSM_OPENAI_KEY_NAME`, `ARCHIVE_KMS_KEY_ARN` (full ARN of the archive KMS key)
 
+#### Reprocessing emails
+
+When extraction falls back to the all-"Unknown" result (e.g. the OpenAI model was retired), the row has `company` and `job_title` "Unknown" and `confidence` 0. Re-running the email alone is a no-op: `internal/db` writes with `attribute_not_exists(id) AND attribute_not_exists(received_at)`, so the re-run counts as a duplicate. `scripts/reprocess-emails.sh` (repo root) handles it, and must run only after the fix is deployed:
+
+```bash
+scripts/reprocess-emails.sh --table "$(terraform -chdir=infra/recruiter-dashboard output -raw dynamodb_table_name)" \
+  --function "$(terraform -chdir=infra/recruiter-dashboard output -raw email_parser_function_name)" --dry-run <message-id>...
+```
+
+- Refuses any row that isn't the fallback (no override), and deletes with a condition re-asserting the fallback state.
+- Then invokes the Lambda synchronously with a synthetic SES event (`mail.timestamp` = the old `received_at`, all verdicts PASS) and checks the new row's `confidence`.
+- One confirmation prompt covers every eligible ID; `--force` skips it.
+- If the invoke fails the row stays deleted; rerun that ID with `--received-at <the printed received_at>`.
+- No S3 cleanup: the re-run copies the same raw bytes to `archive/raw/` and overwrites `archive/clean/{id}.json` (the DynamoDB write is new). `incoming/{id}` must still exist.
+
 ### api-handler (`lambda-src/api-handler/`)
 
 REST API serving anonymized recruiter data. PII is stripped from all responses.
