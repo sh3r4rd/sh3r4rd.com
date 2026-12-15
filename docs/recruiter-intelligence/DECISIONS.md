@@ -13,8 +13,9 @@ them in the AWS pricing pages and the Bedrock model-availability table before re
 
 **Status:** Proposed · **Decided in:** week 3
 
-The extractor calls OpenAI `gpt-5-nano` through `openai-go` with a key held in SSM
-(`internal/extractor/extractor.go:18`, `internal/ssm/ssm.go`).
+The extractor calls OpenAI `gpt-6-luna` through `openai-go` with a key held in SSM
+(`internal/extractor/extractor.go`, `internal/ssm/ssm.go`). It used `gpt-5-nano` until OpenAI
+shut that model down on 2026-12-11 (#160), so the OpenAI baseline is now `gpt-6-luna`.
 
 **Decision:** move extraction to the Bedrock **Converse API** using tool use with a JSON schema
 for structured output, called from Go through `aws-sdk-go-v2/service/bedrockruntime`. The model
