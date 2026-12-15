@@ -1,3 +1,10 @@
+## [1.11.2](https://github.com/sh3r4rd/sh3r4rd.com/compare/v1.11.1...v1.11.2) (2026-12-15)
+
+
+### Bug Fixes
+
+* **budget:** stop Terraform replacing the Bedrock anomaly monitor ([#168](https://github.com/sh3r4rd/sh3r4rd.com/issues/168)) ([#170](https://github.com/sh3r4rd/sh3r4rd.com/issues/170)) ([302f8f1](https://github.com/sh3r4rd/sh3r4rd.com/commit/302f8f1fe5937f8680af8fc6233b73c0a837c6c5))
+
 ## [1.11.1](https://github.com/sh3r4rd/sh3r4rd.com/compare/v1.11.0...v1.11.1) (2026-12-15)
 
 
