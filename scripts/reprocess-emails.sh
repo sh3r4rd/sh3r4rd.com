@@ -58,7 +58,9 @@
 # An email whose extraction failed after #162 never got a row: the Lambda returned an
 # error and wrote nothing. Find it in the email-parser logs by the line
 #   ERROR: extraction failed for email <id> (received_at=<RFC3339>): every OpenAI attempt failed; no row written
-# and pass that logged received_at, unchanged, to --received-at. It is the sort key the
+# or, once the logs have expired, by the tags error-reason=extraction_failed and
+# received-at on its incoming object (aws s3api get-object-tagging). Pass that
+# received_at, unchanged, to --received-at. It is the sort key the
 # Lambda would have written, so it is also the key a still-pending Lambda retry of the
 # same email writes: the conditional DynamoDB write then makes the two runs dedupe
 # (the second counts as a duplicate) instead of creating two rows.

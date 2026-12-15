@@ -133,7 +133,7 @@ Trigger: **SES `SimpleEmailEvent`** (asynchronous `Event` invocation from the re
 | 2 | Fetch raw email | S3 `GetObject` (`incoming/{messageId}`) | 10 MB cap |
 | 3 | Fetch OpenAI key | SSM `GetParameter` (SecureString) | Lazy, in-memory cached across warm invocations |
 | 4 | Parse MIME | `internal/parser` | Handles multipart, base64/quoted-printable, forwarded-email detection (Gmail/Outlook/Apple) |
-| 5 | Extract fields | `internal/extractor` → OpenAI `gpt-6-luna` | Strict JSON schema; 3 retries w/ exponential backoff; if all fail, tags `error-reason=extraction_failed` and fails the invocation (no row is written; Lambda retries asynchronously) |
+| 5 | Extract fields | `internal/extractor` → OpenAI `gpt-6-luna` | Strict JSON schema; 3 retries w/ exponential backoff; stops 3s before the Lambda timeout; if all fail, tags `error-reason=extraction_failed` and `received-at`, and fails the invocation (no row is written; Lambda retries asynchronously) |
 | 6 | Sanitize | `internal/sanitizer` | Phone → E.164, name cleaning |
 | 7 | Persist | DynamoDB `PutItem` | Conditional `attribute_not_exists(id) AND attribute_not_exists(received_at)` → idempotent / dedup |
 | 8 | Tag object | S3 `PutObjectTagging` | `parse-status` = success/partial/failed (+ company, sender, confidence, parsed-at) |
