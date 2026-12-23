@@ -90,7 +90,7 @@ All three targets prompt before overwriting anything. For non-interactive use, s
 - Remote state in S3 (`backend "s3"`: bucket `sh3r4rd-terraform-state`, key `recruiter-dashboard/terraform.tfstate`, S3-native locking via `use_lockfile`); single-developer project
 - AWS region: us-east-1 (required for SES email receiving)
 - DynamoDB: provisioned billing mode (15/15 RCU/WCU, under 25 free tier)
-- S3: AES-256 default encryption with SSE-C blocked, full public access block. `archive/` and `evals/` are SSE-KMS with a customer-managed key (`alias/recruiter-dashboard-archive`, in `modules/s3`): every write there must name the full key ARN, and the bucket policy denies writes that don't. `archive/` moves to Intelligent-Tiering and never expires. The `incoming/` lifecycle expiry is normally 30 days, but production is temporarily set to 3650 (`s3_lifecycle_expiration_days`, a Recruiter Intelligence week 0 stopgap) until #132's cutover restores 30
+- S3: AES-256 default encryption with SSE-C blocked, full public access block. `archive/` and `evals/` are SSE-KMS with a customer-managed key (`alias/recruiter-dashboard-archive`, in `modules/s3`): every write there must name the full key ARN, and the bucket policy denies writes that don't. `archive/` moves to Intelligent-Tiering and never expires. The `incoming/` lifecycle expiry is 30 days (`s3_lifecycle_expiration_days`), so `archive/raw/` holds the only copy of older emails
 - Default tags applied via provider `default_tags` block
 
 ### Backend Lambda Functions
