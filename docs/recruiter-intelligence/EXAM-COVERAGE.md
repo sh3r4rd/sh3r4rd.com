@@ -22,14 +22,14 @@ alternatives its examples name.
 
 | Skill | Abbreviated | Week | Mode | ✓ |
 |---|---|---|---|---|
-| 1.1.1 | Architecture aligned to business needs and constraints | 1, 9 | Build | |
+| 1.1.1 | Architecture aligned to business needs and constraints | 1, 9 | Build | ✓ |
 | 1.1.2 | Proof of concept on Bedrock to validate feasibility, performance and value | 3 | Build | |
-| 1.1.3 | Standardized components, Well-Architected GenAI Lens | 1 (stretch) | Partial | |
+| 1.1.3 | Standardized components, Well-Architected GenAI Lens | 1 (stretch) | Partial | ✓ |
 | 1.2.1 | Assess and choose FMs: benchmarks, capabilities, limits | 3 | Build | |
 | 1.2.2 | Swap models or providers without code changes (Lambda, API Gateway, AppConfig) | 3, 9 | Build | |
 | 1.2.3 | Resilience: circuit breakers, Cross-Region Inference, graceful degradation | 3, 9 | Build | |
 | 1.2.4 | Customization lifecycle: SageMaker deploys, LoRA/adapters, Model Registry, rollback | 3 | Study | |
-| 1.3.1 | Data validation workflows (Glue Data Quality, Data Wrangler, Lambda, CloudWatch) | 1 | Build | |
+| 1.3.1 | Data validation workflows (Glue Data Quality, Data Wrangler, Lambda, CloudWatch) | 1 | Build | ✓ |
 | 1.3.2 | Multimodal processing (Bedrock multimodal, SageMaker Processing, Transcribe) | — | Study | |
 | 1.3.3 | Format input for model-specific requirements (Bedrock JSON, dialog formats) | 2, 3 | Build | |
 | 1.3.4 | Improve input quality (reformatting, Comprehend entities, normalization) | 3, 4 | Build | |
@@ -91,7 +91,7 @@ alternatives its examples name.
 | 3.1.4 | Defence in depth: Comprehend pre-filter, Guardrails, Lambda post-checks, API Gateway | 8 | Build | |
 | 3.1.5 | Threat detection: prompt injection, jailbreaks, adversarial testing | 8 | Build | |
 | 3.2.1 | Protected environments: VPC endpoints, IAM, Lake Formation, access monitoring | 8 | Partial | |
-| 3.2.2 | Privacy: Comprehend and Macie PII, Bedrock privacy, Guardrails, S3 Lifecycle retention | 0, 1, 4, 8 | Build | |
+| 3.2.2 | Privacy: Comprehend and Macie PII, Bedrock privacy, Guardrails, S3 Lifecycle retention | 0, 1, 4, 8 | Build | ✓ |
 | 3.2.3 | Privacy with utility: masking, anonymization | 4, 8 | Build | |
 | 3.3.1 | Compliance: programmatic model cards, Glue lineage, decision logs | 8 | Partial | |
 | 3.3.2 | Source tracking: Glue Data Catalog, attribution metadata, CloudTrail | 4, 8 | Partial | |
@@ -116,7 +116,7 @@ alternatives its examples name.
 | 4.2.5 | Resource allocation: token capacity planning, GenAI-aware auto scaling | 10 | Partial | |
 | 4.2.6 | System performance: call profiling, vector query tuning, LLM latency techniques | 5, 10 | Build | |
 | 4.3.1 | Holistic observability: operational, tracing, business dashboards | 10 | Build | |
-| 4.3.2 | GenAI monitoring: tokens, quality, invocation logs, cost anomalies | 1, 8, 10 | Build | |
+| 4.3.2 | GenAI monitoring: tokens, quality, invocation logs, cost anomalies | 1, 8, 10 | Build | ✓ |
 | 4.3.3 | Integrated observability: audit, forensic traceability, behaviour patterns | 10, 11 | Build | |
 | 4.3.4 | Tool performance: call patterns, tool-call and multi-agent observability | 10 | Build | |
 | 4.3.5 | Vector store operations: monitoring, index optimization, data quality | 5, 10 | Build | |
