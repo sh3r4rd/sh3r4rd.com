@@ -175,11 +175,13 @@ Macie sensitive-data discovery above.
 
 **Shipped**
 - A durable archive. The email-parser copies every email that isn't virus-flagged to
-  `archive/raw/` before parsing it, and writes a clean JSON record to `archive/clean/` after. Both
-  use a customer-managed KMS key, and the bucket policy denies archive writes that don't name it
-  (#132).
+  `archive/raw/` before parsing it. It writes a clean JSON record to `archive/clean/` only after a
+  successful extraction creates a new DynamoDB row, so mail rejected for SPF, DKIM or spam stays
+  raw-only. Both use a customer-managed KMS key, and the bucket policy denies archive writes that
+  don't name it (#132).
 - `cmd/backfill`, which rebuilds `archive/clean/` from `archive/raw/`, and with `--reconcile`
-  first copies any raw email the archive is missing (#133).
+  first copies emails still in `incoming/` that the archive is missing (#133). It doesn't copy
+  virus-flagged emails or ones whose headers it can't read, so those expire with `incoming/`.
 - `incoming/` expiry back to 30 days, after the archive was confirmed to hold every email.
 - The data-quality report (#134), a $10 monthly budget with 50/80/100% alerts and a Bedrock cost
   anomaly monitor (#135), and the SSE-C drift fix (#98).
