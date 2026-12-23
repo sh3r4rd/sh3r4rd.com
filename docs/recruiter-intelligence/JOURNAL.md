@@ -168,6 +168,86 @@ per flagged object ranged from 1 to 6.
 
 ---
 
+## Week 1: data you keep, spend you see
+
+Epic #119 · tasks #98, #132–#137. Written 22 December 2026. The Macie numbers are in § Week 1:
+Macie sensitive-data discovery above.
+
+**Shipped**
+- A durable archive. The email-parser copies every email that isn't virus-flagged to
+  `archive/raw/` before parsing it. It writes a clean JSON record to `archive/clean/` only after a
+  successful extraction creates a new DynamoDB row, so mail rejected for SPF, DKIM or spam stays
+  raw-only. Both use a customer-managed KMS key, and the bucket policy denies archive writes that
+  don't name it (#132).
+- `cmd/backfill`, which rebuilds `archive/clean/` from `archive/raw/`, and with `--reconcile`
+  first copies emails still in `incoming/` that the archive is missing (#133). It doesn't copy
+  virus-flagged emails or ones whose headers it can't read, so those expire with `incoming/`.
+- `incoming/` expiry back to 30 days, after the archive was confirmed to hold every email.
+- The data-quality report (#134), a $10 monthly budget with 50/80/100% alerts and a Bedrock cost
+  anomaly monitor (#135), and the SSE-C drift fix (#98).
+- Both stretch tasks: the Macie scan (#136) and the Generative AI Lens review (#137).
+
+**Numbers** (eval, cost, latency; with the dataset and its size)
+
+| Metric | Before | After | Dataset (n) |
+|---|---|---|---|
+| `incoming/` emails with no raw copy | 14 | 0 | `incoming/` on 22 December (46) |
+| Clean records | 7 | 46 | `archive/raw/` on 22 December (46) |
+| Records written by a second backfill run | — | 0 | the same 46 |
+| Archive objects carrying a tag | — | 0 | raw and clean objects (92) |
+| `incoming/` expiry (days) | 3650 | 30 | lifecycle rule `expire-raw-emails` |
+| Arrival to raw copy / clean record | — | about 2 s / 6 s | emails received after the deploy (2) |
+| Budget alert emails received | — | 3 of 3 | thresholds 50/80/100%, with a temporary $0.50 budget |
+| Body tokens, p50 / max | — | 322 / 583 | data-quality report, 21 November (25) |
+| `Unknown` rate, `phone` / `job_title` | — | 67.4% / 9.8% | the same report, DynamoDB rows (92) |
+
+The data-quality report covers the 25 bodies held on 21 November, not the 46 held now.
+
+**Decisions** (link the `DECISIONS.md` entry and any status change)
+- D-14 added: the Generative AI Lens review's high-risk findings and the plan's responses.
+- D-09: the anomaly monitor filters on a cost category, because customer-managed monitors can't
+  filter on a service directly. Claude on Bedrock bills under its own service code, so the
+  monitor doesn't cover it yet. The $10 budget does.
+- D-01: the OpenAI baseline is now `gpt-6-luna`, because `gpt-5-nano` was retired. The week 2 plan
+  text still names `gpt-5-nano`.
+- A failed extraction now fails the invocation instead of saving an all-`Unknown` row (#162).
+
+**What broke or surprised me**
+- Merged wasn't deployed. The epic reached `main` on 8 December, but nothing was applied until
+  15 December. Fourteen emails that arrived between 21 November and 11 December existed only in
+  `incoming/` until the backfill. The raised expiry is what kept them safe.
+- OpenAI retired `gpt-5-nano`, and 5 emails from 12 to 14 December were saved as all-`Unknown` rows
+  while the parser logged success, so no alarm fired. The fix is a new model, a failing invocation
+  and `scripts/reprocess-emails.sh`. All 5 rows were repaired (#159).
+- S3 rejects a whole tag set if one value has a comma or parentheses. That hit 2 of 6 emails
+  (#167).
+- Terraform wanted to replace the anomaly monitor on every plan until its unused fields were
+  written out as `null` (#168).
+- Week 1 ran about six weeks late: due 8 November, production steps done 22 December.
+
+**Exam skills exercised** (IDs, then tick them in `EXAM-COVERAGE.md`)
+- 1.1.1: an archive and cost controls sized to a small, single-developer workload.
+- 1.1.3: the Well-Architected Generative AI Lens review.
+- 1.3.1: data validation, through the data-quality report and backfill checks.
+- 3.2.2: S3 Lifecycle retention, a customer-managed KMS key and Macie.
+- 4.3.2: AWS Budgets and Cost Anomaly Detection (the cost part of the skill only).
+
+**Spend this week** (Cost Explorer, filtered to the project's tags)
+- Not available by tag: `Project` isn't activated as a cost allocation tag, so the filter returns
+  nothing. By service, the whole account spent about $0.96 from 1 to 22 December. The clearest
+  project cost is the new KMS key at $0.23 so far ($1 a month). Bedrock cost under $0.01 in
+  November.
+
+**Cut or deferred**
+- Nothing cut.
+- Still open in #135: Claude Haiku 5.5 and Sonnet 5.5 can't be invoked until Anthropic's use-case
+  form is submitted. Nova 2 Lite works.
+- Not proven live: rejected mail and archive-write failures are covered by unit tests only.
+- Optional, not done: the 25 raw copies from week 0 are still AES256, not the archive key.
+- Follow-ups outside week 1: #153, #154, #155, #156, #157 and #166.
+
+---
+
 ## Template
 
 ### Week N: <theme>
